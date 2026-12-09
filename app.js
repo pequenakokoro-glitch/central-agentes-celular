@@ -168,7 +168,7 @@
       column: c.column,
       createdAt: c.createdAt || byId.get(c.id)?.createdAt || null,
       doneAt: c.doneAt || byId.get(c.id)?.doneAt || null,
-      from: c.from || null,
+      from: c.from || byId.get(c.id)?.from || null,
       hasDetails: c.hasDetails,
       startedAt: c.startedAt || null,
       recurring: !!c.recurring,
@@ -2287,7 +2287,7 @@
       for (const r of rows) if (r.running && screenBusy.has(r.id) && !r.menu && r.attention !== 'approval' && r.attention !== 'question') Object.assign(r, { status: 'working', attention: null });
       const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip, attention: attentionItems(), priority: (c) => LAUNCH.test(c.title || '') });
       const c0 = rows.find((r) => r.id === coord?.id);
-      autoTick = { at: new Date().toISOString(), coord: c0 ? { name: c0.name, status: c0.status, running: c0.running, menu: c0.menu, attention: c0.attention } : null, attention: attentionItems().length, actions: d.actions.map((x) => `${x.kind}:${x.name}`), free: rows.filter((r) => r.running && r.status === 'idle').map((r) => r.name) };
+      autoTick = { at: new Date().toISOString(), coord: c0 ? { name: c0.name, status: c0.status, running: c0.running, menu: c0.menu, attention: c0.attention } : null, attention: attentionItems().length, actions: d.actions.map((x) => `${x.kind}:${x.name}`), free: rows.filter((r) => r.running && r.status === 'idle').map((r) => r.name), review: officeCards().filter((c) => c.column !== 'done' && c.run?.state === 'review').length, withFrom: officeCards().filter((c) => c.column !== 'done' && c.from).length, replied: Auto.repliedMessages(officeCards(), (c) => LAUNCH.test(c.title || '')).length };
       for (const x of d.actions) {
         if (x.kind === 'wake') {
           const r = await Link.api(`/api/agents/${x.id}/message`, { text: Auto.wakeText() });

@@ -430,7 +430,10 @@
     }
     if (done.length) {
       toast(done.join(' · '));
-      if (config.notify !== false) window.central.notify('Reserva de IA', done.join('\n'));
+      if (config.notify !== false) {
+        window.central.notify('Reserva de IA', done.join('\n'));
+        phonePush('Reserva de IA', done.join('\n'), 'reserva');
+      }
       refreshLive();
       for (const fn of after) fn().catch(() => {});
     }
@@ -452,11 +455,51 @@
       notified.set(i.key, now);
       return true;
     });
-    if (!fresh.length || !document.hidden) {
-      if (fresh.length) paintBadge();
-      return;
-    }
-    window.central.notify(fresh.length === 1 ? 'Central dos Agentes' : `Central dos Agentes · ${fresh.length} alertas`, fresh.map((i) => i.text).slice(0, 4).join('\n'));
+    if (!fresh.length) return;
+    const title = fresh.length === 1 ? 'Central dos Agentes' : `Central dos Agentes · ${fresh.length} alertas`;
+    const body = fresh.map((i) => i.text).slice(0, 4).join('\n');
+    phonePush(title, body);
+    if (!document.hidden) return paintBadge();
+    window.central.notify(title, body);
+  }
+  // Celular: ligar as notificações (Web Push vindo do PC).
+  function pushBox() {
+    const box = section('🔔 Notificações neste celular', h('span', { class: 'count' }, '…'));
+    const status = h('p', { class: 'hint' }, 'Conferindo…');
+    const actions = h('div', { class: 'row-actions' });
+    box.append(status, actions);
+    const paint = async () => {
+      const s = await window.central.pushState().catch(() => ({ state: 'unsupported' }));
+      const count = box.querySelector('.count');
+      count.textContent = { on: 'ligadas', off: 'desligadas', denied: 'bloqueadas', unsupported: '—' }[s.state];
+      status.textContent = {
+        on: 'Ligadas: quando alguém espera você, um risco alto aparece ou a reserva muda, o PC avisa aqui, mesmo com a Central do celular fechada. O ícone da notificação é o da Central.',
+        off: 'Desligadas. Ligue para receber os avisos da Central mesmo com ela fechada (o PC precisa estar ligado com a Central aberta).',
+        denied: 'O navegador bloqueou as notificações da Central. Libere em Configurações do Android → Apps → Chrome (ou a Central) → Notificações, e volte aqui.',
+        unsupported: 'Este navegador não recebe notificações. No iPhone: abra pela tela de início (Compartilhar → Adicionar à Tela de Início).',
+      }[s.state];
+      actions.replaceChildren(
+        ...(s.state === 'on'
+          ? [btn('Mandar um teste', async () => toast((await window.central.pushTest()).sent ? 'Teste enviado: deve chegar em segundos.' : 'O PC não conseguiu mandar. A Central está aberta no PC?', false), 'small'), btn('Desligar', async () => (await window.central.pushDisable(), paint()), 'small')]
+          : s.state === 'off'
+            ? [btn('🔔 Ligar notificações', async () => {
+                const r = await window.central.pushEnable().catch((e) => ({ error: e.message }));
+                if (r.error) toast(r.error === 'denied' ? 'Sem permissão para notificar.' : `Não deu para ligar (${r.error}).`, true);
+                else toast('Notificações ligadas. Mande um teste.');
+                paint();
+              }, 'primary')]
+            : []),
+      );
+    };
+    if (window.central.pushState) paint();
+    else status.textContent = 'Só no celular.';
+    return box;
+  }
+
+  // Celular: o PC manda o aviso por Web Push (chega mesmo com a Central do celular fechada).
+  function phonePush(title, body, tag) {
+    if (window.CENTRAL_PHONE || !window.central.push) return;
+    window.central.push({ op: 'send', title, body, tag }).catch(() => {});
   }
   function paintBadge() {
     const n = result ? result.attention.filter((a) => a.level === 'high').length : 0;
@@ -1042,7 +1085,7 @@
     if (drawerId !== id) {
       drawerDraft = '';
       drawerData = null;
-      stopVoice();
+      stopVoice(false);
     }
     drawerId = id;
     drawerFocusSay = focusSay;
@@ -1064,14 +1107,57 @@
   }, 4000);
   function closeDrawer() {
     drawerId = null;
-    stopVoice();
+    stopVoice(false);
     $('#drawer').classList.add('hidden');
   }
 
   // ---------- Voz: o reconhecimento de fala do navegador escreve no campo, ao vivo ----------
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   let voice = null;
+  // No PC (Electron) a fala é reconhecida no próprio computador (stt.js); no celular, pelo navegador.
+  const localVoice = () => !window.CENTRAL_PHONE && !!window.CentralSTT;
+  async function startLocalVoice(ta, button) {
+    const rec = window.CentralSTT.recorder();
+    const session = { rec, button, local: true };
+    voice = session;
+    button.classList.add('rec');
+    button.textContent = '⏹';
+    button.title = 'Gravando: clique para parar e transformar em texto';
+    try {
+      await rec.start();
+    } catch (e) {
+      voice = null;
+      button.classList.remove('rec');
+      button.textContent = '🎤';
+      toast(/denied|NotAllowed|Permission/i.test(String(e?.name || e)) ? 'O microfone foi bloqueado. Libere o microfone para a Central nas configurações do sistema.' : `Não deu para ligar o microfone (${e?.message || e}).`, true);
+    }
+  }
+  async function stopLocalVoice(s) {
+    const b = s.button;
+    b.classList.remove('rec');
+    b.textContent = '⏳';
+    b.disabled = true;
+    try {
+      const text = await s.rec.stop((msg) => (b.title = msg));
+      if (text) {
+        const box = $('#drawer textarea.composer');
+        drawerDraft = `${(box?.value || drawerDraft).trim()} ${text}`.trim();
+        if (box) {
+          box.value = drawerDraft;
+          box.focus();
+        }
+      } else toast('Não ouvi nada. Fale perto do microfone e tente de novo.', true);
+    } catch (e) {
+      toast(`A voz não funcionou (${String(e?.message || e).slice(0, 120)}). Confira a internet na primeira vez: ela baixa o modelo.`, true);
+    } finally {
+      const nb = $('#drawer button.mic') || b;
+      nb.disabled = false;
+      nb.textContent = '🎤';
+      nb.title = 'Falar (a fala vira texto no campo; confira e envie)';
+    }
+  }
   function startVoice(ta, button) {
+    if (localVoice()) return startLocalVoice(ta, button);
     let rec;
     try {
       rec = new Recognition();
@@ -1109,10 +1195,11 @@
       toast('Não deu para ligar o microfone.', true);
     }
   }
-  function stopVoice() {
+  function stopVoice(keep = true) {
     const s = voice;
     voice = null;
     if (!s) return;
+    if (s.local) return keep ? stopLocalVoice(s) : (s.rec.cancel(), (s.button.textContent = '🎤'), s.button.classList.remove('rec'));
     s.button.classList.remove('rec');
     s.button.textContent = '🎤';
     try {
@@ -1157,7 +1244,7 @@
     const atBottom = !oldChat || oldChat.scrollHeight - oldChat.scrollTop - oldChat.clientHeight < 60;
     const chatTop = oldChat?.scrollTop || 0;
     const openDetails = new Set([...el.querySelectorAll('details[data-k]')].filter((x) => x.open).map((x) => x.dataset.k));
-    if (voice && !el.contains(voice.button)) stopVoice();
+    if (voice && !el.contains(voice.button)) stopVoice(false);
 
     el.classList.remove('hidden');
     const on = Link.status() === 'on';
@@ -1215,12 +1302,12 @@
           say.requestSubmit();
         }
       });
-      const mic = Recognition ? h('button', { type: 'button', class: 'mic', title: 'Falar (a fala vira texto no campo; confira e envie)', 'aria-label': 'Microfone' }, '🎤') : null;
+      const mic = Recognition || localVoice() ? h('button', { type: 'button', class: 'mic', title: 'Falar (a fala vira texto no campo; confira e envie)', 'aria-label': 'Microfone' }, '🎤') : null;
       if (mic) mic.addEventListener('click', () => (voice ? stopVoice() : startVoice(ta, mic)));
       say.append(h('div', { class: 'composer-row' }, ta, mic, h('button', { type: 'submit', class: 'primary send' }, 'Enviar')), h('div', { class: 'say-row' }, h('span', { class: 'hint' }, 'Enter envia · Shift+Enter quebra a linha · comandos como /clear vão direto para a tela')));
       say.addEventListener('submit', async (ev) => {
         ev.preventDefault();
-        stopVoice();
+        stopVoice(false);
         const text = ta.value.trim();
         if (!text) return;
         if (/^\/[a-z]/i.test(text) && row.running) {
@@ -1436,7 +1523,7 @@
         await readFiles();
       }, 'small')),
     );
-    if (window.CENTRAL_PHONE) view.append(box, autoBox(), relayBox(), cleanBox(), fallbackBox());
+    if (window.CENTRAL_PHONE) view.append(pushBox(), box, autoBox(), relayBox(), cleanBox(), fallbackBox());
     else view.append(box, autoBox(), relayBox(), cleanBox(), fallbackBox(), phoneBox(), dataBox);
   }
 
@@ -2071,7 +2158,9 @@
         if (r.error) for (const it of d.send) delete d.state.sent[it.id]; // tenta de novo no próximo ciclo
       }
       if (d.escalate.length && config.notify !== false) {
-        window.central.notify('Ainda esperando você', `${d.escalate.map((x) => x.name).join(', ')}: ${coord.name} não resolveu em ${relayCfg().escalate} min.`);
+        const msg = `${d.escalate.map((x) => x.name).join(', ')}: ${coord.name} não resolveu em ${relayCfg().escalate} min.`;
+        window.central.notify('Ainda esperando você', msg);
+        phonePush('Ainda esperando você', msg, 'esperando');
       }
       config = await window.central.setConfig({ relayState: d.state, relayLog: log.slice(0, 30) });
     } finally {
@@ -2123,6 +2212,10 @@
       return { files: files ? { ...files, remote: null } : null, config: safe, live: Link.status() === 'on' };
     },
     api: (path, body) => Link.api(path, body),
+    push: async (body) => {
+      if (body.op === 'test') return window.central.push({ op: 'send', title: 'Central dos Agentes', body: 'Teste: as notificações da Central chegam neste celular. 🎉', tag: 'teste' });
+      return window.central.push(body);
+    },
     config: async (patch) => {
       config = await window.central.setConfig(patch);
       render();

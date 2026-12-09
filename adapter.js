@@ -74,13 +74,52 @@
       if (hello) hello.config = r;
       return r;
     },
+    // Com a Central do celular aberta: mostra pelo service worker (no Android, new Notification não
+    // funciona). Se este celular já recebe Web Push do PC, o PC manda e aqui não repete.
     notify: async (title, body) => {
-      try {
-        if (Notification.permission === 'granted') new Notification(title, { body, icon: 'icon-192.png' });
-      } catch {}
       if (navigator.vibrate) navigator.vibrate([120, 60, 120]);
+      try {
+        if (Notification.permission !== 'granted' || !('serviceWorker' in navigator)) return false;
+        const reg = await navigator.serviceWorker.ready;
+        if (await reg.pushManager?.getSubscription()) return true;
+        await reg.showNotification(title, { body, icon: 'icon-192.png', badge: 'badge-96.png', tag: 'central' });
+      } catch {}
       return true;
     },
+    // Web Push: o PC manda o aviso mesmo com a Central do celular fechada.
+    pushState: async () => {
+      if (!('serviceWorker' in navigator) || !('PushManager' in window)) return { state: 'unsupported' };
+      if (Notification.permission === 'denied') return { state: 'denied' };
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (!sub) return { state: 'off' };
+      const r = await raw.api('/push', { op: 'has', endpoint: sub.endpoint });
+      return { state: r.has ? 'on' : 'off', count: r.count };
+    },
+    pushEnable: async () => {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') return { error: 'denied' };
+      const k = await raw.api('/push', { op: 'key' });
+      if (k.error) return k;
+      const reg = await navigator.serviceWorker.ready;
+      const key = Uint8Array.from(atob(k.key.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (k.key.length % 4)) % 4)), (c) => c.charCodeAt(0));
+      let sub = await reg.pushManager.getSubscription();
+      if (sub && sub.options?.applicationServerKey && new Uint8Array(sub.options.applicationServerKey).join() !== key.join()) {
+        await sub.unsubscribe();
+        sub = null;
+      }
+      sub = sub || (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }));
+      return raw.api('/push', { op: 'subscribe', subscription: sub.toJSON() });
+    },
+    pushDisable: async () => {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (!sub) return { ok: true };
+      await raw.api('/push', { op: 'unsubscribe', endpoint: sub.endpoint });
+      await sub.unsubscribe();
+      return { ok: true };
+    },
+    pushTest: () => raw.api('/push', { op: 'test' }),
     openExternal: async (url) => window.open(url, '_blank', 'noopener'),
     copy: async (text) => navigator.clipboard?.writeText(text),
     which: async () => null,

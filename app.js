@@ -2286,6 +2286,7 @@
       }
       for (const r of rows) if (r.running && screenBusy.has(r.id) && !r.menu && r.attention !== 'approval' && r.attention !== 'question') Object.assign(r, { status: 'working', attention: null });
       const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip, attention: attentionItems(), priority: (c) => LAUNCH.test(c.title || '') });
+      if (config.autoMoveErr === 'notFound') d.actions = d.actions.filter((x) => x.kind !== 'move'); // sem mover pela conexão: passar entre colegas fica com a coordenação
       const c0 = rows.find((r) => r.id === coord?.id);
       autoTick = { at: new Date().toISOString(), coord: c0 ? { name: c0.name, status: c0.status, running: c0.running, menu: c0.menu, attention: c0.attention } : null, attention: attentionItems().length, actions: d.actions.map((x) => `${x.kind}:${x.name}`), free: rows.filter((r) => r.running && r.status === 'idle').map((r) => r.name), review: officeCards().filter((c) => c.column !== 'done' && c.run?.state === 'review').length, withFrom: officeCards().filter((c) => c.column !== 'done' && c.from).length, replied: Auto.repliedMessages(officeCards(), (c) => LAUNCH.test(c.title || '')).length };
       for (const x of d.actions) {
@@ -2320,6 +2321,15 @@
         else closed++;
       }
       if (!closed && replied.length && moveErr && config.autoMoveErr !== moveErr) config = await window.central.setConfig({ autoMoveErr: moveErr });
+      // O Mini Office instalado não move card pela conexão (versão antiga): a coordenação move pela ferramenta dela.
+      // Uma lista só, com os ids, no máximo a cada 30 min.
+      if (!closed && replied.length && moveErr === 'notFound' && coord && Date.now() - (config.repliedAskAt || 0) >= 30 * MIN) {
+        const all = Auto.repliedMessages(officeCards(), (c) => LAUNCH.test(c.title || ''));
+        const text = `[Central] Limpeza do quadro, rápida e sem análise: ${all.length} recado(s) entre agentes já respondidos estão como "terminou" e contam como cards parados. Mova cada um para Done com move_task (column "done") agora, sem abrir nem revisar (o trabalho de verdade está no card original):\n${all.slice(0, 40).map((c) => `- ${c.id} · ${(c.title || '').slice(0, 60)}`).join('\n')}`;
+        const r = await Link.api(`/api/agents/${coord.id}/message`, { text });
+        if (!r.error) note(`Quadro: pedi a ${coord.name} para mover ${all.length} recado(s) já respondidos para Done (o Mini Office instalado não deixa a Central mover)`);
+        config = await window.central.setConfig({ repliedAskAt: Date.now() });
+      }
       if (closed) note(`Quadro: ${closed} recado(s) entre agentes já respondidos foram para Done (o trabalho de verdade continua no card original)`);
       // Melhorias dos riscos, sem esperar ninguém: um card por risco para a coordenação, no máximo a cada 3 dias.
       const improveAt = { ...(config.improveAt || {}) };

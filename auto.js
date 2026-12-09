@@ -7,6 +7,7 @@
   const DEFAULTS = { enabled: false };
   const WAKE_EVERY = 10 * MIN;
   const NUDGE_EVERY = 5 * MIN;
+  const NUDGE_BUSY = 10 * MIN; // ocupada: o recado fica na fila dela; não empilhar
   const CARD_RETRY = 30 * MIN;
   const RESUME_TTL = 2 * 60 * MIN; // card reenviado como recado: o estado dele não muda, não repetir logo (2 h)
   const REPLY_GRACE = 1 * MIN;
@@ -128,7 +129,7 @@
     const busyButNeeded = coord && coord.status === 'working' && (attention.length > 0 || (longIdle && (todo || lines.length)));
     // Para a coordenação, card "em andamento" na coluna dela não conta: livre é estar parada no prompt.
     const coordFree = coord && !skip.has(coord.id) && (coord.status === 'idle' || (coord.status === 'calling' && coord.attention === 'reply'));
-    if (coord && coord.running && !coord.menu && (((coordFree || asking) && (needs || asking)) || busyButNeeded) && now - (st.nudgeAt || 0) >= NUDGE_EVERY) {
+    if (coord && coord.running && !coord.menu && (((coordFree || asking) && (needs || asking)) || busyButNeeded) && now - (st.nudgeAt || 0) >= (coordFree || asking ? NUDGE_EVERY : NUDGE_BUSY)) {
       const text = nudgeText(idleNoCard, lines, todo, finished, attention);
       actions.push({ kind: 'nudge', id: coord.id, name: coord.name, text: asking ? text.replace('[Central]', '[Central] A dona não responde perguntas de processo: decida pelas suas instruções e pelo AGENTS.md e siga. Só aprovação de produção na Play ou gasto de dinheiro espera por ela.') : text });
       st.nudgeAt = now;

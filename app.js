@@ -16,6 +16,8 @@
   let live = null; // /api/state
   let liveAt = 0; // quando o /api/state respondeu pela última vez
   const LIVE_STALE = 70 * 1000;
+  const BUSY_SCREEN = /esc to interrupt|\bWorking \(\d/i;
+  const screenBusy = new Map(); // agente -> quando a tela mostrou que ele está trabalhando
   const liveFresh = () => !!live && Link.status() === 'on' && Date.now() - liveAt < LIVE_STALE;
   let liveBoards = null; // /api/boards
   const tokens = { today: new Map(), week: new Map(), at: 0 };
@@ -185,6 +187,7 @@
     // que ele volta a trabalhar, e aí o painel mostrava 0 trabalhando.
     const calling = key === 'approval' || key === 'calling' || l.attention === 'approval' || l.attention === 'question' || l.menu;
     if (calling) return { status: 'calling', running: true, l };
+    if (Date.now() - (screenBusy.get(a.id) || 0) < 3 * MIN) return { status: 'working', running: true, l }; // visto trabalhando na tela
     if ((!key || IDLE_KEYS.has(key)) && !l.background) return { status: l.attention === 'reply' ? 'calling' : 'idle', running: true, l };
     return { status: 'working', running: true, l };
   }
@@ -2237,18 +2240,23 @@
       const rowsById = new Map((result.rows || []).map((r) => [r.id, r]));
       const rows = result.team.map((a) => ({ ...a, runningCard: rowsById.get(a.id)?.runningCard || null }));
       const skip = new Set([...Object.keys(config.fallbackState || {}), ...cleaning()]);
-      const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip, attention: attentionItems(), priority: (c) => LAUNCH.test(c.title || '') });
       const log = [...(config.autoLog || [])];
       const note = (text) => log.unshift({ at: new Date().toISOString(), text });
-      const c0 = rows.find((r) => r.id === coord?.id);
-      autoTick = { at: new Date().toISOString(), coord: c0 ? { name: c0.name, status: c0.status, running: c0.running, menu: c0.menu, attention: c0.attention } : null, attention: attentionItems().length, actions: d.actions.map((x) => `${x.kind}:${x.name}`), free: rows.filter((r) => r.running && r.status === 'idle').map((r) => r.name) };
-      // Aviso que só pede Enter (ex.: o do auto mode na reserva) trava o agente: aperta Enter.
       for (const a of result.team.filter((x) => x.running)) {
         const r = await Link.api(`/api/agents/${a.id}`);
-        if (r.error || r.menu?.options?.length || !Fallback.noticeOnScreen(r.screen)) continue;
+        if (r.error) continue;
+        // Trabalhando pela tela ("esc to interrupt"): no Codex o Mini Office não marca a atividade e ele parecia livre.
+        if (BUSY_SCREEN.test(String(r.screen || '').slice(-1500))) screenBusy.set(a.id, Date.now());
+        else screenBusy.delete(a.id);
+        // Aviso que só pede Enter (ex.: o do auto mode na reserva) trava o agente: aperta Enter.
+        if (r.menu?.options?.length || !Fallback.noticeOnScreen(r.screen)) continue;
         const k = await Link.api(`/api/agents/${a.id}/keys`, { key: 'enter' });
         note(k.error ? `${a.name} parado num aviso; não deu para apertar Enter (${errText(k.error)})` : `${a.name} estava parado num aviso que só pedia Enter: apertei`);
       }
+      for (const r of rows) if (r.running && screenBusy.has(r.id) && !r.menu && r.attention !== 'approval' && r.attention !== 'question') Object.assign(r, { status: 'working', attention: null });
+      const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip, attention: attentionItems(), priority: (c) => LAUNCH.test(c.title || '') });
+      const c0 = rows.find((r) => r.id === coord?.id);
+      autoTick = { at: new Date().toISOString(), coord: c0 ? { name: c0.name, status: c0.status, running: c0.running, menu: c0.menu, attention: c0.attention } : null, attention: attentionItems().length, actions: d.actions.map((x) => `${x.kind}:${x.name}`), free: rows.filter((r) => r.running && r.status === 'idle').map((r) => r.name) };
       for (const x of d.actions) {
         if (x.kind === 'wake') {
           const r = await Link.api(`/api/agents/${x.id}/message`, { text: Auto.wakeText() });

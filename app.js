@@ -20,7 +20,8 @@
   const screenBusy = new Map(); // agente -> quando a tela mostrou que ele está trabalhando
   const screenSig = new Map(); // agente -> {sig, at}: tela sem os números, para ver se está andando
   const unstuckAt = new Map();
-  const STUCK_MS = 15 * 60000;
+  const RUNNING_CMD = /Running…|Running\.\.\.|• Running|\bnpm (test|run)\b|node scripts\/qa|gradlew|playwright/i; // teste ou build rodando: espera mais
+  const STUCK_MS = 5 * 60000; // 5 min com a tela parada; 20 min seguidos no mesmo trabalho também conta
   const liveFresh = () => !!live && Link.status() === 'on' && Date.now() - liveAt < LIVE_STALE;
   let liveBoards = null; // /api/boards
   const tokens = { today: new Map(), week: new Map(), at: 0 };
@@ -2260,7 +2261,7 @@
         const lines = Fallback.screenText(r.screen).split('\n').filter((x) => x.trim());
         if (BUSY_SCREEN.test(lines.slice(-12).join('\n'))) screenBusy.set(a.id, Date.now());
         else screenBusy.delete(a.id);
-        // Preso: "trabalhando" com a tela igual (fora o relógio) há 15 min. A Central destrava sozinha:
+        // Preso: "trabalhando" com a tela igual (fora o relógio) há 5 min (15 se um comando está rodando). A Central destrava sozinha:
         // Esc interrompe e um recado manda retomar do ponto em que parou. No máximo a cada 30 min.
         // Assinatura: só as linhas logo acima do "Working" (recado na fila não conta como avanço).
         const wi = lines.map((x) => /\bWorking \(|esc to interrupt/i.test(x)).lastIndexOf(true);
@@ -2269,7 +2270,7 @@
         const turnMin = tm ? Number(tm[1] || 0) * 60 + Number(tm[2]) : 0;
         const seenSig = screenSig.get(a.id);
         if (!screenBusy.has(a.id) || !seenSig || seenSig.sig !== sig) screenSig.set(a.id, { sig, at: Date.now() });
-        if (screenBusy.has(a.id) && Date.now() - (unstuckAt.get(a.id) || 0) >= 2 * STUCK_MS && (Date.now() - (screenSig.get(a.id)?.at || Date.now()) >= STUCK_MS || turnMin >= 40)) {
+        if (screenBusy.has(a.id) && Date.now() - (unstuckAt.get(a.id) || 0) >= 2 * STUCK_MS && (Date.now() - (screenSig.get(a.id)?.at || Date.now()) >= (RUNNING_CMD.test(sig) ? 3 * STUCK_MS : STUCK_MS) || turnMin >= 20)) {
           unstuckAt.set(a.id, Date.now());
           const k = await Link.api(`/api/agents/${a.id}/keys`, { key: 'esc' });
           await new Promise((ok) => setTimeout(ok, 2000));

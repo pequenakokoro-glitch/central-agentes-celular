@@ -1,5 +1,5 @@
 // Guarda a tela para abrir rápido e sem rede (os dados sempre vêm do PC, ao vivo).
-const CACHE = 'central-vmxg1p3o9';
+const CACHE = 'central-vmxg1wdc6';
 const FILES = ['./', 'index.html', 'styles.css', 'metrics.js', 'link.js', 'fallback.js', 'relay.js', 'clean.js', 'auto.js', 'ias.js', 'avatars.js', 'team.js', 'adapter.js', 'app.js', 'manifest.webmanifest', 'icon-v2-192.png', 'icon-v2-512.png', 'badge-96.png', 'icon.svg'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

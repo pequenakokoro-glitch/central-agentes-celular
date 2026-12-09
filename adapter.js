@@ -159,4 +159,36 @@
     { once: true },
   );
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+  // Botão "Instalar" no topo enquanto a Central não está instalada (o Chrome nem sempre mostra o aviso sozinho,
+  // por exemplo logo depois de desinstalar).
+  const installed = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  let deferred = null;
+  function installButton() {
+    if (installed() || document.getElementById('install')) return;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.id = 'install';
+    b.className = 'primary';
+    b.textContent = '📲 Instalar';
+    b.addEventListener('click', async () => {
+      if (deferred) {
+        deferred.prompt();
+        const r = await deferred.userChoice.catch(() => null);
+        if (r?.outcome === 'accepted') b.remove();
+        deferred = null;
+        return;
+      }
+      const ios = /iphone|ipad/i.test(navigator.userAgent);
+      alert(ios ? 'No iPhone: toque em Compartilhar (quadrado com seta) → "Adicionar à Tela de Início".' : 'No Chrome: toque no menu ⋮ (canto de cima) → "Instalar app" ou "Adicionar à tela inicial" → Instalar. Se abriu em outro navegador, abra este link no Chrome.');
+    });
+    document.querySelector('.top-right')?.prepend(b);
+  }
+  addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferred = e;
+    installButton();
+  });
+  addEventListener('appinstalled', () => document.getElementById('install')?.remove());
+  installButton();
 })();

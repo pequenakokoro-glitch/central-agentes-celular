@@ -73,7 +73,7 @@
 
     const idleNoCard = [];
     const taken = new Set();
-    for (const a of rows) {
+    for (let a of rows) {
       if (a.id === coordinatorId || skip.has(a.id)) continue;
       // Fora do escritório com card na coluna: a Central chama e entrega (o Mini Office liga o agente).
       if (!a.running) {
@@ -89,6 +89,8 @@
       // Depois de 3 min: com card, entrega o próximo (isso já tira a espera); sem card, dá ciente.
       const noAction = a.status === 'calling' && !a.menu && (a.attention === 'reply' || !a.rawAttention) && a.rawAttention !== 'approval' && a.rawAttention !== 'question';
       // Parou no meio do card (prompt livre, card ainda "em andamento", sem pergunta): depois de 3 min a Central manda continuar.
+      // Card em andamento marcado como espera ([espera: …]): esperar não é parar; vale como sem card (próximo da fila ou ciente).
+      if (a.runningCard && HOLD.test(a.runningCard.title || '')) a = { ...a, runningCard: null };
       if (a.runningCard?.run?.state === 'running' && !a.menu && (a.status === 'idle' || noAction) && !gave[a.id]) {
         stopped[a.id] = st.stopped?.[a.id] || now;
         if (now - stopped[a.id] >= REPLY_ACK && !poked[a.id]) {

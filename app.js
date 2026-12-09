@@ -548,7 +548,9 @@
   }
 
   // ---------- Textos ----------
-  const STATUS = { working: 'trabalhando', idle: 'livre', calling: 'esperando você', away: 'fora', unknown: '—' };
+  const STATUS = { working: 'trabalhando', idle: 'livre', calling: 'esperando resposta', away: 'fora', unknown: '—' };
+  // Quem só parou ou respondeu não espera a dona: a Central entrega o próximo card, manda continuar ou passa para a coordenação.
+  const statusText = (r) => (r.status === 'calling' && (r.attention === 'reply' || !r.rawAttention) ? 'parou · a Central cuida' : STATUS[r.status]);
 
   // "Atenção agora" em texto, com a dica do que fazer: para a coordenadora (attention_now e cobrança).
   const ATT_HINT = {
@@ -600,7 +602,7 @@
       case 'question':
         return `${v.name} fez uma pergunta e está esperando`;
       case 'reply':
-        return `${v.name} terminou e respondeu: está esperando você`;
+        return `${v.name} terminou e respondeu: a Central passa o próximo passo`;
       case 'stuck':
         return `${v.name} parece travado`;
       case 'prFailing':
@@ -1148,7 +1150,7 @@
         'tr',
         { class: `s-${r.status} row-open`, title: `Abrir o chat de ${r.name}`, onclick: (e) => !e.target.closest('button, a, input, select, textarea, label, summary') && openDrawer(r.id) },
         h('td', {}, h('div', { class: 'who' }, face(r.id, 'md'), h('div', {}, btn(r.name, () => openDrawer(r.id), 'agent-name'), h('div', { class: 'role' }, r.profession || 'sem cargo'), reserveChip(r), r.doing ? h('div', { class: 'doing', title: r.doing }, r.doing) : null))),
-        h('td', {}, h('span', { class: `status s-${r.status}` }, STATUS[r.status]), r.status === 'calling' && waitingSince.get(r.id) ? h('div', { class: 'role' }, ago(Date.now() - waitingSince.get(r.id))) : null),
+        h('td', {}, h('span', { class: `status s-${r.status}` }, statusText(r)), r.status === 'calling' && waitingSince.get(r.id) ? h('div', { class: 'role' }, ago(Date.now() - waitingSince.get(r.id))) : null),
         h('td', { class: 'n' }, num(r.open)),
         h('td', { class: 'n' }, num(r.done), r.donePrev ? h('div', { class: 'role' }, `antes: ${r.donePrev}`) : null),
         h('td', { class: 'n' }, shareBar(r.share)),
@@ -1412,7 +1414,7 @@
     const on = Link.status() === 'on';
     const d = drawerData;
     const kids = [
-      h('div', { class: 'drawer-head' }, face(row.id, 'lg'), h('div', {}, h('h2', {}, row.name), h('div', { class: 'role' }, `${row.profession || 'sem cargo'} · ${row.provider || ''} ${row.model || ''}`), reserveChip(row)), h('span', { class: `status s-${row.status}` }, STATUS[row.status]), btn('×', closeDrawer, 'close', 'Fechar')),
+      h('div', { class: 'drawer-head' }, face(row.id, 'lg'), h('div', {}, h('h2', {}, row.name), h('div', { class: 'role' }, `${row.profession || 'sem cargo'} · ${row.provider || ''} ${row.model || ''}`), reserveChip(row)), h('span', { class: `status s-${row.status}` }, statusText(row)), btn('×', closeDrawer, 'close', 'Fechar')),
     ];
     let ta = null;
     if (!on) kids.push(h('p', { class: 'hint' }, errText('offline')));

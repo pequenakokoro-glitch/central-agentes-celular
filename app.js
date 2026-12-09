@@ -2262,15 +2262,19 @@
         else screenBusy.delete(a.id);
         // Preso: "trabalhando" com a tela igual (fora o relógio) há 15 min. A Central destrava sozinha:
         // Esc interrompe e um recado manda retomar do ponto em que parou. No máximo a cada 30 min.
-        const sig = lines.slice(-40).join('\n').replace(/\d+/g, '#');
+        // Assinatura: só as linhas logo acima do "Working" (recado na fila não conta como avanço).
+        const wi = lines.map((x) => /\bWorking \(|esc to interrupt/i.test(x)).lastIndexOf(true);
+        const sig = (wi > 0 ? lines.slice(Math.max(0, wi - 8), wi) : lines.slice(-40)).join('\n').replace(/\d+/g, '#');
+        const tm = wi >= 0 ? lines[wi].match(/Working \((?:(\d+)h )?(\d+)m/) : null;
+        const turnMin = tm ? Number(tm[1] || 0) * 60 + Number(tm[2]) : 0;
         const seenSig = screenSig.get(a.id);
         if (!screenBusy.has(a.id) || !seenSig || seenSig.sig !== sig) screenSig.set(a.id, { sig, at: Date.now() });
-        else if (Date.now() - seenSig.at >= STUCK_MS && Date.now() - (unstuckAt.get(a.id) || 0) >= 2 * STUCK_MS) {
+        if (screenBusy.has(a.id) && Date.now() - (unstuckAt.get(a.id) || 0) >= 2 * STUCK_MS && (Date.now() - (screenSig.get(a.id)?.at || Date.now()) >= STUCK_MS || turnMin >= 40)) {
           unstuckAt.set(a.id, Date.now());
           const k = await Link.api(`/api/agents/${a.id}/keys`, { key: 'esc' });
           await new Promise((ok) => setTimeout(ok, 2000));
-          const m = k.error ? k : await Link.api(`/api/agents/${a.id}/message`, { text: '[Central] Você ficou 15 minutos sem avanço na tela (comando ou espera travada) e a Central interrompeu. Retome agora de onde parou: se um comando travou, rode de outro jeito ou com tempo limite; se estava esperando algo, siga com o que dá e anote o que falta no card. Não espere a dona.' });
-          note(m.error ? `${a.name} preso há 15 min sem avanço: não deu para destravar (${errText(m.error)})` : `${a.name} estava preso há 15 min sem avanço: interrompi e mandei retomar`);
+          const m = k.error ? k : await Link.api(`/api/agents/${a.id}/message`, { text: '[Central] Você ficou muito tempo sem avanço na tela (comando ou espera travada, por exemplo esperando resposta de colega) e a Central interrompeu. Retome agora de onde parou: se um comando travou, rode de outro jeito ou com tempo limite; se estava esperando algo, siga com o que dá e anote o que falta no card. Não espere a dona.' + (a.id === coord?.id ? ' Você coordena: agora trate o Atenção agora até zerar (attention_now e attention_ack) e passe um card para cada pessoa livre. Para pedir algo a um colega use send_task com reply false: esperar a resposta dele é o que te trava.' : '') });
+          note(m.error ? `${a.name} preso sem avanço: não deu para destravar (${errText(m.error)})` : `${a.name} estava preso sem avanço${turnMin ? ` (${turnMin} min no mesmo trabalho)` : ''}: interrompi e mandei retomar`);
           screenSig.delete(a.id);
           continue;
         }

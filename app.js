@@ -2214,6 +2214,9 @@
   // A dona não é intermediária: liga a coordenadora, entrega o próximo card a quem está livre e
   // cutuca a coordenadora quando alguém fica sem card (Auto).
   let autoBusy2 = 0;
+  let autoTick = null;
+  let lastTickKey = '';
+  let lastTickAt = 0;
   // Riscos com melhoria que a coordenação aplica (uso da conta é da reserva; cards parados a Central já reenvia).
   const AUTO_RISKS = new Set(['backlog', 'throughputDrop', 'leadRise', 'bottleneck', 'busFactor', 'coordinator', 'staleTodo']);
   const autoCfg = () => ({ ...Auto.DEFAULTS, ...(config.auto || {}) });
@@ -2237,6 +2240,8 @@
       const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip, attention: attentionItems(), priority: (c) => LAUNCH.test(c.title || '') });
       const log = [...(config.autoLog || [])];
       const note = (text) => log.unshift({ at: new Date().toISOString(), text });
+      const c0 = rows.find((r) => r.id === coord?.id);
+      autoTick = { at: new Date().toISOString(), coord: c0 ? { name: c0.name, status: c0.status, running: c0.running, menu: c0.menu, attention: c0.attention } : null, attention: attentionItems().length, actions: d.actions.map((x) => `${x.kind}:${x.name}`), free: rows.filter((r) => r.running && r.status === 'idle').map((r) => r.name) };
       // Aviso que só pede Enter (ex.: o do auto mode na reserva) trava o agente: aperta Enter.
       for (const a of result.team.filter((x) => x.running)) {
         const r = await Link.api(`/api/agents/${a.id}`);
@@ -2279,6 +2284,13 @@
         }
       }
       if (JSON.stringify(improveAt) !== JSON.stringify(config.improveAt || {})) config = await window.central.setConfig({ improveAt });
+      // Resumo de cada giro (diagnóstico): a cada 5 min, ou quando muda.
+      const tickKey = JSON.stringify({ ...autoTick, at: 0 });
+      if (tickKey !== lastTickKey || Date.now() - lastTickAt > 5 * 60000) {
+        lastTickKey = tickKey;
+        lastTickAt = Date.now();
+        config = await window.central.setConfig({ autoTick });
+      }
       if (log.length !== (config.autoLog || []).length || d.actions.length || JSON.stringify(d.state) !== JSON.stringify(config.autoState || {})) {
         config = await window.central.setConfig({ autoState: d.state, autoLog: log.slice(0, 40) });
         if (d.actions.length) setTimeout(refreshLive, 3000);

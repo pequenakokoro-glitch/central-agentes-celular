@@ -8,7 +8,7 @@
   const WAKE_EVERY = 10 * MIN;
   const NUDGE_EVERY = 5 * MIN;
   const CARD_RETRY = 30 * MIN;
-  const RESUME_TTL = 12 * 60 * MIN; // card reenviado como recado: o estado dele não muda, não repetir logo
+  const RESUME_TTL = 2 * 60 * MIN; // card reenviado como recado: o estado dele não muda, não repetir logo (2 h)
   const REPLY_GRACE = 1 * MIN;
   const GIVE_GAP = 2 * MIN; // depois de entregar um card a alguém, dá 2 min para ele pegar antes de mandar outro
   const ASK_GRACE = 2 * MIN;
@@ -17,7 +17,7 @@
   const ACK_AGAIN = 10 * MIN;
   const WAKE_AGENT = 10 * MIN; // agente fora com card: chama e entrega (um por vez)
   // Itens do Atenção agora que a própria Central resolve (sem gastar token); o resto é da coordenação.
-  const CENTRAL_KEYS = new Set(['reply', 'idleWithCards', 'awayWithCards', 'cardStopped']);
+  const CENTRAL_KEYS = new Set(['reply', 'idleWithCards', 'awayWithCards']); // card parado no meio: a Central reenvia, mas a coordenação também vê (pode ser Done ou espera)
   const QUEUED_STALE = 5 * MIN; // card "na fila" com o agente parado: a entrega se perdeu // deixa o encaminhamento para a coordenação agir antes
 
   const HOLD = /^\s*\[(espera|pausad|aguard|bloquead)|bloquead|n[aã]o (come[cç]|inici)/i;

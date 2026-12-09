@@ -2169,7 +2169,7 @@
       const sizes = await window.central.sessions();
       const rowsById = new Map((result.rows || []).map((r) => [r.id, r]));
       const team = result.team.map((a) => ({ ...a, runningCard: rowsById.get(a.id)?.runningCard || null }));
-      const skip = new Set(Object.keys(config.fallbackState || {}));
+      const skip = new Set(Object.entries(config.fallbackState || {}).filter(([, s]) => s.on === 'custom').map(([id]) => id)); // IA gratuita: não mexe na conversa
       const d = Clean.decide({ team, sizes, config: cleanCfg(), state: config.cleanState, done: config.cleanDone, now: Date.now(), skip });
       const done = { ...(config.cleanDone || {}) };
       const log = [...(config.cleanLog || [])];
@@ -2256,7 +2256,9 @@
     try {
       const rowsById = new Map((result.rows || []).map((r) => [r.id, r]));
       const rows = result.team.map((a) => ({ ...a, runningCard: rowsById.get(a.id)?.runningCard || null }));
-      const skip = new Set([...Object.keys(config.fallbackState || {}), ...cleaning()]);
+      // Só fica de fora quem acabou de trocar de ferramenta (a sessão está reiniciando); na reserva há mais tempo, trabalha normal.
+      const switching = Object.entries(config.fallbackState || {}).filter(([, s]) => Date.now() - (Date.parse(s.at) || 0) < 3 * MIN).map(([id]) => id);
+      const skip = new Set([...switching, ...cleaning()]);
       const log = [...(config.autoLog || [])];
       const note = (text) => log.unshift({ at: new Date().toISOString(), text });
       for (const a of result.team.filter((x) => x.running)) {

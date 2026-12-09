@@ -86,7 +86,8 @@
       seen[coord.id] = st.seen?.[coord.id] || now;
       asking = now - seen[coord.id] >= ASK_GRACE;
     }
-    const busyButNeeded = coord && coord.status === 'working' && longIdle && (todo || lines.length);
+    // Ocupada (ex.: lendo recados) não é motivo para o Atenção agora ou quem está parado esperarem: avisa a cada 5 min.
+    const busyButNeeded = coord && coord.status === 'working' && (attention.length > 0 || (longIdle && (todo || lines.length)));
     if (coord && coord.running && !coord.menu && (((free(coord) || asking) && (needs || asking)) || busyButNeeded) && now - (st.nudgeAt || 0) >= NUDGE_EVERY) {
       const text = nudgeText(idleNoCard, lines, todo, finished, attention);
       actions.push({ kind: 'nudge', id: coord.id, name: coord.name, text: asking ? text.replace('[Central]', '[Central] A dona não responde perguntas de processo: decida pelas suas instruções e pelo AGENTS.md e siga. Só aprovação de produção na Play ou gasto de dinheiro espera por ela.') : text });

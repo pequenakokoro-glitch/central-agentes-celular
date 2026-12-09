@@ -1,6 +1,6 @@
 // Guarda a tela para abrir rápido e sem rede (os dados sempre vêm do PC, ao vivo).
-const CACHE = 'central-vmxfyrkzs';
-const FILES = ['./', 'index.html', 'styles.css', 'metrics.js', 'link.js', 'fallback.js', 'relay.js', 'clean.js', 'auto.js', 'ias.js', 'avatars.js', 'team.js', 'adapter.js', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'badge-96.png', 'icon.svg'];
+const CACHE = 'central-vmxfz62xp';
+const FILES = ['./', 'index.html', 'styles.css', 'metrics.js', 'link.js', 'fallback.js', 'relay.js', 'clean.js', 'auto.js', 'ias.js', 'avatars.js', 'team.js', 'adapter.js', 'app.js', 'manifest.webmanifest', 'icon-v2-192.png', 'icon-v2-512.png', 'badge-96.png', 'icon.svg'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
 });
@@ -29,7 +29,7 @@ self.addEventListener('push', (e) => {
   } catch {
     d = { body: e.data ? e.data.text() : '' };
   }
-  e.waitUntil(self.registration.showNotification(d.title || 'Central dos Agentes', { body: d.body || '', icon: 'icon-192.png', badge: 'badge-96.png', tag: d.tag || 'central', renotify: true, timestamp: d.at || Date.now(), vibrate: [120, 60, 120] }));
+  e.waitUntil(self.registration.showNotification(d.title || 'Central dos Agentes', { body: d.body || '', icon: 'icon-v2-192.png', badge: 'badge-96.png', tag: d.tag || 'central', renotify: true, timestamp: d.at || Date.now(), vibrate: [120, 60, 120] }));
 });
 // Tocar na notificação abre a Central do celular (ou traz para a frente).
 self.addEventListener('notificationclick', (e) => {

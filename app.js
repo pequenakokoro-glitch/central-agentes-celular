@@ -211,6 +211,7 @@
         status: s.status,
         running: s.running,
         attention: s.running ? attention : null,
+        rawAttention: s.running ? l?.attention || null : null, // o que o Mini Office marcou (sem marca + "chamando" = aviso sem pergunta)
         menu: !!l?.menu,
         doing: l?.running && l.activity && !IDLE_KEYS.has(l.activity.key) ? `${l.activity.emoji || ''} ${l.activity.text || ''}`.trim() : '',
         task: l?.task || a.task || null,
@@ -1449,7 +1450,14 @@
       }
 
       // Parado esperando uma tecla, sem menu numerado (aviso, "Enter to continue", Bash sem opções): ⏎ e Esc à vista.
-      if (row.running && !d.menu?.options?.length && (Fallback.waitsKey(d.screen) || (row.status === 'calling' && row.attention !== 'reply'))) {
+      const nextOfRow = officeCards().find((c) => c.column === row.id && Auto.startable(c));
+      if (row.running && !d.menu?.options?.length && !Fallback.waitsKey(d.screen) && row.status === 'calling' && !row.rawAttention) {
+        // "Chamando você" sem pergunta nem menu: só avisou que parou. Ciente tira da espera; a Central faz isso sozinha em 3 min.
+        kids.push(h('div', { class: 'menu-box' }, h('div', { class: 'menu-q' }, `${row.name} só avisou que parou: não há pergunta para responder`), h('div', { class: 'menu-opts' },
+          nextOfRow ? btn(`▶ Entregar o próximo card`, () => startCard(nextOfRow.id), 'primary') : null,
+          btn('✓ Ciente', () => pressKey(row, 'esc'), nextOfRow ? '' : 'primary')),
+          h('p', { class: 'hint' }, 'Se você não fizer nada, a Central resolve sozinha em 3 minutos.')));
+      } else if (row.running && !d.menu?.options?.length && (Fallback.waitsKey(d.screen) || (row.status === 'calling' && row.attention !== 'reply'))) {
         kids.push(h('div', { class: 'menu-box' }, h('div', { class: 'menu-q' }, '✋ Esperando uma tecla na tela'), h('pre', { class: 'screen' }, Fallback.screenText(d.screen).split('\n').slice(-14).join('\n')), h('div', { class: 'menu-opts' }, btn('⏎ Continuar (Enter)', () => pressKey(row, 'enter'), 'primary'), btn('Esc', () => pressKey(row, 'esc')), btn('↑', () => pressKey(row, 'up')), btn('↓', () => pressKey(row, 'down')))));
       }
 

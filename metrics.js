@@ -155,7 +155,9 @@ const Metrics = (() => {
         attention: a.attention || null,
         stuck: a.stuck || null,
         open: theirs.length,
-        nextCard: theirs.find((c) => !c.run || c.run.state === 'stopped' || c.run.state === 'review') || null,
+        // Próximo card a fazer: o que nunca começou ou parou no meio. "Terminou" (review) já foi feito: é da coordenação.
+        nextCard: theirs.find((c) => !c.run || c.run.state === 'stopped') || null,
+        todoCount: theirs.filter((c) => !c.run || c.run.state === 'stopped').length,
         runningCard: theirs.find((c) => c.run && (c.run.state === 'running' || c.run.state === 'queued' || c.run.state === 'waiting')) || null,
         done: did.length,
         donePrev: didPrev.length,
@@ -191,8 +193,8 @@ const Metrics = (() => {
     }
     for (const row of rows) {
       if (!row.open || row.runningCard || !row.nextCard) continue;
-      if (row.running && row.status === 'idle') push(attention, { level: 'medium', key: 'idleWithCards', vars: { name: row.name, n: row.open }, agentId: row.id, cardId: row.nextCard.id, action: 'start' });
-      else if (!row.running) push(attention, { level: 'low', key: 'awayWithCards', vars: { name: row.name, n: row.open }, agentId: row.id, cardId: row.nextCard.id, action: 'start' });
+      if (row.running && row.status === 'idle') push(attention, { level: 'medium', key: 'idleWithCards', vars: { name: row.name, n: row.todoCount }, agentId: row.id, cardId: row.nextCard.id, action: 'start' });
+      else if (!row.running) push(attention, { level: 'low', key: 'awayWithCards', vars: { name: row.name, n: row.todoCount }, agentId: row.id, cardId: row.nextCard.id, action: 'start' });
     }
     if (mine.length) push(attention, { level: 'medium', key: 'mine', vars: { n: mine.length }, action: 'board' });
     const oldTodo = todo.filter((c) => now - time(c.createdAt) >= L.oldTodoDays * DAY);

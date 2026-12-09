@@ -8,8 +8,8 @@
   const WAKE_EVERY = 10 * MIN;
   const NUDGE_EVERY = 5 * MIN;
   const NUDGE_BUSY = 10 * MIN; // ocupada: o recado fica na fila dela; não empilhar
-  const CARD_RETRY = 30 * MIN;
-  const RESUME_TTL = 2 * 60 * MIN; // card reenviado como recado: o estado dele não muda, não repetir logo (2 h)
+  const CARD_RETRY = 10 * MIN;
+  const RESUME_TTL = 20 * MIN; // card reenviado como recado: o estado dele não muda; tenta de novo em 20 min
   const REPLY_GRACE = 1 * MIN;
   const GIVE_GAP = 2 * MIN; // depois de entregar um card a alguém, dá 2 min para ele pegar antes de mandar outro
   const ASK_GRACE = 2 * MIN;
@@ -82,6 +82,27 @@
         }
         continue;
       }
+      // "Chamando você" sem pergunta nem menu (ex.: aviso de que parou) ou "respondeu": nada para a dona fazer.
+      // Depois de 3 min: com card, entrega o próximo (isso já tira a espera); sem card, dá ciente.
+      const noAction = a.status === 'calling' && !a.menu && (a.attention === 'reply' || !a.rawAttention) && a.rawAttention !== 'approval' && a.rawAttention !== 'question';
+      if (noAction && !a.runningCard && !gave[a.id]) {
+        seen[a.id] = st.seen?.[a.id] || now;
+        if (now - seen[a.id] >= REPLY_ACK) {
+          const next = queue(a.id)[0];
+          if (next) {
+            actions.push({ kind: 'start', id: a.id, name: a.name, cardId: next.id, title: next.title });
+            gave[a.id] = now;
+            if (next.startedAt && !next.recurring) resumed[next.id] = now;
+            else tried[next.id] = now;
+            continue;
+          }
+          if (!acked[a.id]) {
+            actions.push({ kind: 'ack', id: a.id, name: a.name });
+            acked[a.id] = now;
+          }
+        }
+        if (a.attention !== 'reply') continue;
+      }
       if (!free(a)) continue;
       const lost = stale.get(a.id);
       const next = lost && !resumed[lost.id] ? { ...lost, startedAt: lost.startedAt || 'queued' } : queue(a.id)[0];
@@ -104,7 +125,7 @@
         continue;
       }
       // Terminou e respondeu, sem mais card: depois de 3 min a Central dá ciente (a coordenação já recebeu a resposta).
-      if (a.attention === 'reply' && !acked[a.id] && now - (seen[a.id] || now) >= REPLY_ACK) {
+      if (a.attention === 'reply' && !acked[a.id] && !actions.some((x) => x.kind === 'ack' && x.id === a.id) && now - (seen[a.id] || now) >= REPLY_ACK) {
         actions.push({ kind: 'ack', id: a.id, name: a.name });
         acked[a.id] = now;
       }

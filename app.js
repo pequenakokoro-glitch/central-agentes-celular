@@ -393,7 +393,7 @@
     await sleep(9000);
     const list = during.slice(0, 8).map((t) => `- ${t.slice(0, 300)}`).join('\n');
     await Link.api(`/api/agents/${m.id}/message`, {
-      text: `[Central] Você voltou para o ${NAMES[m.fields.provider]}. Enquanto o limite estava esgotado, você trabalhou na reserva gratuita e recebeu estes pedidos:\n${list}\nConfira o estado atual (quadro, git status, arquivos) antes de seguir. Se não houver nada pendente, responda só "ok".`,
+      text: `[Central] Você voltou para o ${NAMES[m.fields.provider]}. Enquanto o limite estava esgotado, você trabalhou em outra IA (reserva) e recebeu estes pedidos:\n${list}\nConfira o estado atual (quadro, git status, arquivos) antes de seguir. Se não houver nada pendente, responda só "ok".`,
     });
   }
 
@@ -408,7 +408,7 @@
       const byId = new Map((files?.agents || []).map((a) => [a.id, a]));
       const agents = result.team.map((a) => ({ ...a, status: a.status === 'calling' && a.attention === 'reply' ? 'idle' : a.status, effort: byId.get(a.id)?.effort || '', command: byId.get(a.id)?.command || '', provider: liveAgent(a.id)?.provider || a.provider, model: liveAgent(a.id)?.model ?? a.model }));
       const state = { ...(config.fallbackState || {}) };
-      const moves = Fallback.decide({ agents, accounts: files.usage, state, config: fbCfg(), quotaHit }).filter((m) => Date.now() - (fbLastTry.get(m.id) || 0) > 2 * MIN);
+      const moves = Fallback.decide({ agents, accounts: files.usage, state, config: fbCfg(), quotaHit, reserve: files.ias?.reserve || {}, coordinatorId: coordinator()?.id || null }).filter((m) => Date.now() - (fbLastTry.get(m.id) || 0) > 2 * MIN);
       if (!moves.length) return;
       for (const m of moves) {
         fbLastTry.set(m.id, Date.now());
@@ -427,10 +427,10 @@
           after.push(() => resume(m, snap));
         }
         quotaHit.delete(m.id);
-        const why = { claudeOut: 'limite do Claude acabou', codexOut: 'limite do Codex acabou', freeOut: 'o modelo grátis bateu limite' }[m.reason] || '';
+        const why = { claudeOut: 'limite do Claude acabou', codexOut: 'limite do Codex acabou', freeOut: 'o modelo grátis bateu limite', claudeFull: 'o Claude emprestado chegou no limite reservado para os desenvolvedores' }[m.reason] || '';
         const text =
           m.to === 'restore'
-            ? `${m.name} voltou para o ${NAMES[m.fields.provider] || m.fields.provider}`
+            ? `${m.name} voltou para o ${NAMES[m.fields.provider] || m.fields.provider}${why ? ` (${why})` : ''}`
             : m.to === 'nextFree'
               ? `${m.name} trocou para ${m.fields.model} (${why})`
               : `${m.name} foi para ${m.to === 'custom' ? `IA gratuita (${m.fields.model})` : NAMES[m.to]} (${why})`;
@@ -966,10 +966,9 @@
     const actions = h('span', { class: 'row-actions' });
     const on = Link.status() === 'on';
     if (a.action === 'approve' || a.action === 'open') actions.append(btn(a.action === 'approve' ? 'Ver e responder' : 'Abrir', () => openDrawer(a.agentId), 'small primary'));
-    if (a.action === 'start' && a.cardId) actions.append(btn('Entregar card', () => startCard(a.cardId), 'small primary', 'Manda o card para o agente começar (liga o agente se estiver fora)'));
+    // Entregar card e dar ciente são trabalho da Central (no automático) e da coordenação, não da dona: sem botão aqui.
     if (a.action === 'board') actions.append(btn('Ver quadro', () => switchTab('board'), 'small'));
     if (a.action === 'link' && a.url) actions.append(btn('Abrir PR', () => window.central.openExternal(a.url), 'small'));
-    actions.append(btn('✓ Ciente', () => ackAttention(a), 'small', a.key === 'reply' ? 'Tira da lista e a marca de "respondeu" no Mini Office' : 'Já tratei / não precisa: tira da lista por 12 h (volta se mudar)'));
     if (!on) for (const b of actions.querySelectorAll('button.primary')) (b.disabled = true), (b.title = errText('offline'));
     return h('li', { class: `lvl-${a.level}${a.agentId ? ' row-open' : ''}`, onclick: a.agentId ? (e) => !e.target.closest('button, a') && openDrawer(a.agentId) : null }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'sr' }, a.level === 'high' ? 'Urgente: ' : a.level === 'medium' ? 'Importante: ' : 'Aviso: '), h('span', { class: 'alert-text', title: attentionText(a) }, attentionText(a)), actions);
   }
@@ -1452,11 +1451,9 @@
       // Parado esperando uma tecla, sem menu numerado (aviso, "Enter to continue", Bash sem opções): ⏎ e Esc à vista.
       const nextOfRow = officeCards().find((c) => c.column === row.id && Auto.startable(c));
       if (row.running && !d.menu?.options?.length && !Fallback.waitsKey(d.screen) && row.status === 'calling' && !row.rawAttention) {
-        // "Chamando você" sem pergunta nem menu: só avisou que parou. Ciente tira da espera; a Central faz isso sozinha em 3 min.
-        kids.push(h('div', { class: 'menu-box' }, h('div', { class: 'menu-q' }, `${row.name} só avisou que parou: não há pergunta para responder`), h('div', { class: 'menu-opts' },
-          nextOfRow ? btn(`▶ Entregar o próximo card`, () => startCard(nextOfRow.id), 'primary') : null,
-          btn('✓ Ciente', () => pressKey(row, 'esc'), nextOfRow ? '' : 'primary')),
-          h('p', { class: 'hint' }, 'Se você não fizer nada, a Central resolve sozinha em 3 minutos.')));
+        // "Chamando você" sem pergunta nem menu: só avisou que parou. Não é com a dona: a Central entrega o próximo card,
+        // manda continuar ou dá ciente sozinha em 3 min. Sem botão.
+        kids.push(h('p', { class: 'hint' }, `${row.name} só avisou que parou. Não precisa de você: a Central ${nextOfRow ? 'entrega o próximo card' : 'manda continuar ou dá ciente'} sozinha.`));
       } else if (row.running && !d.menu?.options?.length && (Fallback.waitsKey(d.screen) || (row.status === 'calling' && row.attention !== 'reply'))) {
         kids.push(h('div', { class: 'menu-box' }, h('div', { class: 'menu-q' }, '✋ Esperando uma tecla na tela'), h('pre', { class: 'screen' }, Fallback.screenText(d.screen).split('\n').slice(-14).join('\n')), h('div', { class: 'menu-opts' }, btn('⏎ Continuar (Enter)', () => pressKey(row, 'enter'), 'primary'), btn('Esc', () => pressKey(row, 'esc')), btn('↑', () => pressKey(row, 'up')), btn('↓', () => pressKey(row, 'down')))));
       }

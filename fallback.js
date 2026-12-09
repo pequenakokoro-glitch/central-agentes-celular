@@ -1,4 +1,4 @@
-// Reserva quando o limite acaba: Claude -> Codex -> IA gratuita (OpenCode com modelos grátis, como
+// Reserva quando o limite acaba: Claude -> Codex -> IA gratuita; Codex -> Claude emprestado (até 70%, coordenação até 90%) -> IA gratuita (OpenCode com modelos grátis, como
 // "Outra CLI" do Mini Office) -> modelo local (Ollama). Se um modelo grátis bate limite, passa para o
 // próximo da lista. Quando o limite pago volta, o agente volta para a ferramenta de antes.
 // Aqui só a decisão (sem tela e sem rede), para dar para testar. Quem executa é o app.js,
@@ -14,6 +14,10 @@ const Fallback = (() => {
     freeCommand: '', // vazio = o lançador da Central (bin/ia-gratuita.js), que o app preenche
     freeModels: ['opencode/deepseek-v4.1-flash-free', 'opencode/glm-5.3-flash-free', 'opencode/big-pickle', 'opencode/mimo-v2.6-flash-free', 'ollama/qwen2.5-coder:7b'],
     restore: true, // volta quando o limite reinicia
+    // Codex acabou: quem usa Codex pega o Claude emprestado enquanto sobra limite para quem já usa Claude (os desenvolvedores).
+    claudeModel: 'sonnet',
+    borrowOthers: 70, // % de uso do Claude até onde um agente do Codex pode emprestar
+    borrowCoord: 90, // a coordenação tem prioridade: fica no Claude até 90%
   };
 
   const PAID = ['claude', 'codex'];
@@ -40,6 +44,7 @@ const Fallback = (() => {
   }
 
   function fieldsFor(target, original, cfg) {
+    if (target === 'claude' && original.provider !== 'claude') return { provider: 'claude', model: cfg.claudeModel || '', effort: '' };
     if (target === 'codex') return { provider: 'codex', model: cfg.codexModel || '', effort: original.effort || '' };
     if (target === 'custom') return { provider: 'custom', model: cfg.freeModels?.[0] || '', effort: '', command: cfg.freeCommand };
     return { provider: original.provider, model: original.model || '', effort: original.effort || '', command: original.command || '' };
@@ -75,19 +80,29 @@ const Fallback = (() => {
   // quotaHit: ids dos agentes na reserva cuja tela mostra limite do modelo grátis.
   // state: { [id]: { original: {provider, model, effort, command}, on: 'codex'|'custom', at } }
   // Devolve as trocas a fazer: [{ id, name, to: 'codex'|'custom'|'restore', reason, fields }]
-  function decide({ agents, accounts, state = {}, config = {}, now = Date.now(), quotaHit = new Set() }) {
+  // reserve: o modo reserva do Broto (OmniRoute) por ferramenta, { codex: { on, until } }: ligado = o limite daquela ferramenta acabou.
+  function decide({ agents, accounts, state = {}, config = {}, now = Date.now(), quotaHit = new Set(), reserve = {}, coordinatorId = null }) {
     const cfg = { ...DEFAULTS, ...config };
     if (!cfg.enabled) return [];
     const out = [];
-    const ex = (p) => exhausted(p, accounts, now, cfg.threshold);
+    const ex = (p) => exhausted(p, accounts, now, cfg.threshold) || !!(reserve?.[p]?.on && (!reserve[p].until || reserve[p].until > now));
+    const claudeUse = () => usageOf('claude', accounts, now) ?? 0;
+    const borrowMax = (a) => (a.id === coordinatorId ? cfg.borrowCoord : cfg.borrowOthers);
+    // Margem de 10 pontos para começar a emprestar: não fica trocando de ferramenta a cada oscilação da janela de 5 h.
+    const canBorrow = (a, margin = 0) => !ex('claude') && claudeUse() < borrowMax(a) - margin;
     for (const a of agents || []) {
       if (a.status === 'working' || a.status === 'calling') continue; // não corta ninguém no meio
       const s = state[a.id];
       if (!s) {
         if (!PAID.includes(a.provider) || !ex(a.provider)) continue;
         const original = { provider: a.provider, model: a.model || '', effort: a.effort || '', command: a.command || '' };
-        const other = a.provider === 'claude' ? 'codex' : null;
-        const to = cfg.chain && other && !ex(other) ? other : 'custom';
+        if (a.provider === 'codex') {
+          // Codex acabou: Claude emprestado se sobra limite; senão fica no Codex (o modo reserva leva para a IA gratuita).
+          if (canBorrow(a, 10)) out.push({ id: a.id, name: a.name, to: 'claude', reason: 'codexOut', original, fields: fieldsFor('claude', original, cfg) });
+          else if (!reserve?.codex?.on) out.push({ id: a.id, name: a.name, to: 'custom', reason: 'codexOut', original, fields: fieldsFor('custom', original, cfg) });
+          continue;
+        }
+        const to = cfg.chain && !ex('codex') ? 'codex' : 'custom';
         out.push({ id: a.id, name: a.name, to, reason: `${a.provider}Out`, original, fields: fieldsFor(to, original, cfg) });
         continue;
       }
@@ -95,6 +110,9 @@ const Fallback = (() => {
       if (a.provider !== s.on) continue; // alguém trocou à mão: não brigamos com isso
       if (cfg.restore && !ex(s.original.provider)) {
         out.push({ id: a.id, name: a.name, to: 'restore', reason: 'back', original: s.original, fields: fieldsFor('restore', s.original, cfg) });
+      } else if (s.on === 'claude' && s.original.provider === 'codex' && !canBorrow(a)) {
+        // O Claude emprestado chegou no limite de quem empresta: devolve para o Codex (reserva gratuita); os desenvolvedores ficam com o resto.
+        out.push({ id: a.id, name: a.name, to: 'restore', reason: 'claudeFull', original: s.original, fields: fieldsFor('restore', s.original, cfg) });
       } else if (s.on === 'codex' && ex('codex')) {
         out.push({ id: a.id, name: a.name, to: 'custom', reason: 'codexOut', original: s.original, fields: fieldsFor('custom', s.original, cfg) });
       } else if (s.on === 'custom' && quotaHit.has(a.id)) {

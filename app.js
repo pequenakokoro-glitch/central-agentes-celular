@@ -2310,6 +2310,11 @@
           note(r.error ? `Não deu para avisar ${x.name} (${errText(r.error)})` : `Avisei ${x.name}: ${x.text.split(/\. Distribua|\n/)[0].replace('[Central] ', '').slice(0, 160)}`);
         }
       }
+      // Recados já respondidos saem do quadro (Done): eram a maior parte dos "cards parados".
+      const replied = Auto.repliedMessages(officeCards(), (c) => LAUNCH.test(c.title || '')).slice(0, 25);
+      let closed = 0;
+      for (const c of replied) if (!(await Link.api('/api/boards/move', { cwd: officeCwd, id: c.id, column: 'done' })).error) closed++;
+      if (closed) note(`Quadro: ${closed} recado(s) entre agentes já respondidos foram para Done (o trabalho de verdade continua no card original)`);
       // Melhorias dos riscos, sem esperar ninguém: um card por risco para a coordenação, no máximo a cada 3 dias.
       const improveAt = { ...(config.improveAt || {}) };
       if (coord) {

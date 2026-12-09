@@ -147,11 +147,21 @@
     return parts.join(' ');
   }
 
+  // Recado entre agentes (send_task) vira card já iniciado, com remetente (só esses têm "from" no Mini Office). Quando o colega responde ele fica
+  // "terminou" para sempre e enche o quadro. O trabalho de verdade está no card original: o recado pode ir
+  // para Done. Fica de fora o que é do lançamento ou está marcado como espera.
+  function repliedMessages(cards, priority = () => false) {
+    return cards.filter((c) => {
+      if (c.column === 'done' || c.column === 'todo' || c.column === 'me' || c.run?.state !== 'review' || !c.from || c.recurring) return false;
+      return !HOLD.test(c.title || '') && !priority(c);
+    });
+  }
+
   function wakeText() {
     return '[Central] A Central te ligou porque você estava fora e a equipe parou. Faça a conferência da skill coordenacao-kanban agora: quem espera por você, quadro limpo, e um card para cada pessoa livre.';
   }
 
-  const api = { decide, wakeText, nudgeText, startable, DEFAULTS, CENTRAL_KEYS };
+  const api = { decide, wakeText, nudgeText, startable, repliedMessages, DEFAULTS, CENTRAL_KEYS };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.Auto = api;
 })(typeof window !== 'undefined' ? window : globalThis);

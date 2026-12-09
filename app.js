@@ -2141,6 +2141,7 @@
     const box = section('🧹 Conversa nova automática', h('span', { class: `status ${cfg.enabled ? 's-working' : 's-away'}` }, cfg.enabled ? 'ligada' : 'desligada'));
     box.append(h('p', { class: 'hint' }, 'Conversa longa gasta muito token: cada pedido reenvia a conversa inteira. Quando a sessão de um agente passa do tamanho abaixo, a Central pede um bilhete de passagem nas notas, encerra e liga o agente numa conversa nova, e ele continua pelo bilhete. Só com o agente livre e sem card no meio; no máximo uma vez por hora para cada um.'));
     const form = h('form', { class: 'goals-form' });
+    if (cfg.enabled && config.autoWhy) box.append(h('p', { class: 'hint warn' }, `⚠ Parado: ${config.autoWhy}${config.autoWhyAt ? ` (desde ${new Date(config.autoWhyAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })})` : ''}.`));
     const enabled = h('input', { type: 'checkbox', checked: cfg.enabled || null });
     const mb = h('input', { type: 'number', min: '1', max: '200', step: '1', value: cfg.mb, 'aria-label': 'Tamanho máximo da sessão' });
     form.append(
@@ -2168,7 +2169,14 @@
   let autoBusy2 = false;
   const autoCfg = () => ({ ...Auto.DEFAULTS, ...(config.auto || {}) });
   async function runAuto() {
-    if (window.CENTRAL_PHONE || autoBusy2 || !autoCfg().enabled || !liveFresh() || !result) return;
+    if (window.CENTRAL_PHONE || autoBusy2) return;
+    // Motivo de não agir fica guardado e aparece no quadro do automático: parado sem explicação ninguém percebe.
+    const why = !autoCfg().enabled ? 'desligado' : Link.status() !== 'on' ? `sem conexão com o Mini Office (${Link.status()})` : !liveFresh() ? `sem resposta do Mini Office ${live ? ago(Date.now() - liveAt) : "desde que abriu"}` : !result ? 'sem dados' : '';
+    if (why) {
+      if (config.autoWhy !== why) config = await window.central.setConfig({ autoWhy: why, autoWhyAt: new Date().toISOString() });
+      return;
+    }
+    if (config.autoWhy) config = await window.central.setConfig({ autoWhy: '', autoWhyAt: new Date().toISOString() });
     const coord = coordinator();
     autoBusy2 = true;
     try {
@@ -2212,6 +2220,7 @@
     const cfg = autoCfg();
     const box = section('🤖 Equipe no automático', h('span', { class: `status ${cfg.enabled ? 's-working' : 's-away'}` }, cfg.enabled ? 'ligado' : 'desligado'));
     box.append(h('p', { class: 'hint' }, `Você não precisa ser intermediária. A cada minuto a Central: liga a coordenação se ela estiver fora; entrega o próximo card da coluna a quem está livre (nunca os [espera], [pausado] ou bloqueados) e reenvia os que pararam; e cobra a coordenação${coordinator() ? ` (${coordinator().name})` : ''}, que é quem passa os cards: "Atenção agora" até zerar, cards do lançamento, gente parada sem card, cards prontos para Done e perguntas que ela faria a você. A coordenação é quem você escolher em Metas e alertas, ou o agente com cargo de coordenação ou gestão.`));
+    if (cfg.enabled && config.autoWhy) box.append(h('p', { class: 'hint warn' }, `⚠ Parado: ${config.autoWhy}${config.autoWhyAt ? ` (desde ${new Date(config.autoWhyAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })})` : ''}.`));
     const enabled = h('input', { type: 'checkbox', checked: cfg.enabled || null });
     enabled.addEventListener('change', async () => {
       config = await window.central.setConfig({ auto: { ...cfg, enabled: enabled.checked } });
@@ -2272,6 +2281,7 @@
     const box = section('🧭 Encaminhar para a coordenação', h('span', { class: `status ${cfg.enabled ? 's-working' : 's-away'}` }, cfg.enabled ? 'ligado' : 'desligado'));
     box.append(h('p', { class: 'hint' }, `Quando um agente fica "Aguardando você" (terminou e respondeu, ou fez uma pergunta), a Central manda o final da tela dele para ${coord ? coord.name : 'quem coordena'}, que repassa o card, responde a dúvida do fluxo ou deixa um resumo para você. Se você deixar, ela também responde os pedidos de permissão (aprova o que é seguro e recusa o que apaga, publica ou sai do projeto). A coordenadora recebe só quando está livre; se estiver fora, a Central chama ela. Quem coordena: o mesmo de "Quem recebe os cards de melhoria", acima.`));
     const form = h('form', { class: 'goals-form' });
+    if (cfg.enabled && config.autoWhy) box.append(h('p', { class: 'hint warn' }, `⚠ Parado: ${config.autoWhy}${config.autoWhyAt ? ` (desde ${new Date(config.autoWhyAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })})` : ''}.`));
     const enabled = h('input', { type: 'checkbox', checked: cfg.enabled || null });
     const minutes = h('input', { type: 'number', min: '0', max: '120', step: '1', value: cfg.minutes, 'aria-label': 'Minutos esperando' });
     const escalate = h('input', { type: 'number', min: '5', max: '600', step: '5', value: cfg.escalate, 'aria-label': 'Minutos até avisar você' });

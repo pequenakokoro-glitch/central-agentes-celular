@@ -59,6 +59,18 @@ const Fallback = (() => {
   const QUOTA = /(rate.?limit|quota|too many requests|\b429\b|resource.?exhausted|limit (reached|exceeded)|usage limit|free (tier|usage) (limit|exhausted)|insufficient (credits|balance)|model (is )?(not available|unavailable|deprecated))/i;
   const quotaOnScreen = (screen) => QUOTA.test(screenText(screen).split('\n').slice(-25).join('\n'));
 
+  // Aviso informativo que só espera Enter (não é pergunta nem permissão): a Central aperta Enter.
+  // Ex.: o aviso do Claude sobre o auto mode quando passa pela reserva (localhost:20128).
+  const NOTICE_KEY = /Enter to continue\s*·\s*Esc to cancel/i;
+  const NOTICE_SAFE = /(auto mode|classifier|We're changing|What's new|release notes|novidades)/i;
+  const DANGER = /(allow|permit|permiss|delete|apagar|run this|execute|bash\(|yes, and|don't ask|trust (this|the) folder)/i;
+  const noticeOnScreen = (screen) => {
+    const tail = screenText(screen).split('\n').slice(-30).join('\n');
+    return NOTICE_KEY.test(tail) && NOTICE_SAFE.test(tail) && !DANGER.test(tail);
+  };
+  // Tela parada esperando uma tecla, sem menu numerado (para mostrar ⏎ e Esc em destaque).
+  const waitsKey = (screen) => /(Enter to (continue|confirm|select)|Press Enter|Esc to (cancel|interrupt))/i.test(screenText(screen).split('\n').slice(-8).join('\n'));
+
   // agents: [{ id, name, provider, model, effort, command, status }]
   // quotaHit: ids dos agentes na reserva cuja tela mostra limite do modelo grátis.
   // state: { [id]: { original: {provider, model, effort, command}, on: 'codex'|'custom', at } }
@@ -98,7 +110,7 @@ const Fallback = (() => {
     return out;
   }
 
-  return { decide, usageOf, exhausted, quotaOnScreen, screenText, DEFAULTS };
+  return { decide, usageOf, exhausted, quotaOnScreen, noticeOnScreen, waitsKey, screenText, DEFAULTS };
 })();
 
 if (typeof module !== 'undefined') module.exports = Fallback;

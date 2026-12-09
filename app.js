@@ -1124,6 +1124,21 @@
   let drawerDraft = '';
   let drawerSent = []; // o que você mandou e ainda não apareceu na conversa
 
+  async function pressKey(row, key) {
+    const r = await act(`/api/agents/${row.id}/keys`, { key });
+    if (r) setTimeout(() => loadDrawer(row.id), 500);
+    return r;
+  }
+  // Comando de barra (/clear, /compact...): digita na tela e aperta Enter.
+  async function slash(row, text) {
+    const r = await act(`/api/agents/${row.id}/keys`, { text });
+    if (!r) return null;
+    await sleep(300);
+    const e = await act(`/api/agents/${row.id}/keys`, { key: 'enter' }, `${text} enviado para ${row.name}.`);
+    setTimeout(() => loadDrawer(row.id), 800);
+    return e;
+  }
+
   function bubble(m) {
     const mine = m.role === 'user';
     const time = m.pending ? '🕓' : m.at ? new Date(m.at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : '';
@@ -1184,7 +1199,12 @@
         kids.push(menu);
       }
 
-      // Escrever: Enter envia (Shift+Enter quebra a linha); 🎤 fala vira texto; "Só digitar" responde um "Outro".
+      // Parado esperando uma tecla, sem menu numerado (aviso, "Enter to continue", Bash sem opções): ⏎ e Esc à vista.
+      if (row.running && !d.menu?.options?.length && (Fallback.waitsKey(d.screen) || row.status === 'calling')) {
+        kids.push(h('div', { class: 'menu-box' }, h('div', { class: 'menu-q' }, '✋ Esperando uma tecla na tela'), h('pre', { class: 'screen' }, Fallback.screenText(d.screen).split('\n').slice(-14).join('\n')), h('div', { class: 'menu-opts' }, btn('⏎ Continuar (Enter)', () => pressKey(row, 'enter'), 'primary'), btn('Esc', () => pressKey(row, 'esc')), btn('↑', () => pressKey(row, 'up')), btn('↓', () => pressKey(row, 'down')))));
+      }
+
+      // Escrever: Enter envia (Shift+Enter quebra a linha); 🎤 fala vira texto.
       const say = h('form', { class: 'say composer-box' });
       ta = h('textarea', { rows: 2, class: 'composer', placeholder: row.running ? `Mensagem para ${row.name}` : `${row.name} está fora: a mensagem liga o agente` });
       ta.value = drawerDraft;
@@ -1197,22 +1217,16 @@
       });
       const mic = Recognition ? h('button', { type: 'button', class: 'mic', title: 'Falar (a fala vira texto no campo; confira e envie)', 'aria-label': 'Microfone' }, '🎤') : null;
       if (mic) mic.addEventListener('click', () => (voice ? stopVoice() : startVoice(ta, mic)));
-      const typeOnly = h('button', { type: 'button', class: 'small', title: 'Escreve na tela sem apertar Enter (para responder um "Outro" ou completar um campo)' }, 'Só digitar');
-      typeOnly.addEventListener('click', async () => {
-        const text = ta.value;
-        if (!text.trim()) return;
-        const r = await act(`/api/agents/${row.id}/keys`, { text }, 'Digitado na tela.');
-        if (r) {
-          ta.value = drawerDraft = '';
-          setTimeout(() => loadDrawer(row.id), 600);
-        }
-      });
-      say.append(h('div', { class: 'composer-row' }, ta, mic, h('button', { type: 'submit', class: 'primary send' }, 'Enviar')), h('div', { class: 'say-row' }, typeOnly, h('span', { class: 'hint' }, 'Enter envia · Shift+Enter quebra a linha')));
+      say.append(h('div', { class: 'composer-row' }, ta, mic, h('button', { type: 'submit', class: 'primary send' }, 'Enviar')), h('div', { class: 'say-row' }, h('span', { class: 'hint' }, 'Enter envia · Shift+Enter quebra a linha · comandos como /clear vão direto para a tela')));
       say.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         stopVoice();
         const text = ta.value.trim();
         if (!text) return;
+        if (/^\/[a-z]/i.test(text) && row.running) {
+          if (await slash(row, text)) ta.value = drawerDraft = '';
+          return;
+        }
         const r = await act(`/api/agents/${row.id}/message`, { text });
         if (r) {
           drawerSent.push({ id: row.id, text, at: Date.now() });
@@ -1226,6 +1240,7 @@
       const controls = h('div', { class: 'row-actions' });
       if (!row.running) controls.append(btn('▶ Ligar (conversa nova)', () => act(`/api/agents/${row.id}/start`, {}, 'Entrando.'), 'small'));
       if (!row.running && d.canResume) controls.append(btn('↺ Continuar a última sessão', () => act(`/api/agents/${row.id}/start`, { resume: true }, 'Voltando à última sessão.'), 'small'));
+      if (row.running) controls.append(btn('🧹 Limpar contexto (/clear)', () => confirm(`Limpar a conversa de ${row.name}? Ele começa do zero (o quadro e os arquivos continuam).`) && slash(row, '/clear'), 'small', 'Manda /clear: a conversa recomeça e gasta menos tokens'));
       if (row.running) controls.append(btn('⏹ Encerrar turno', () => stopAgent(row), 'small'));
       controls.append(btn('✏️ Editar informações', () => openEditor(row.id), 'small'));
       kids.push(controls);
@@ -1978,6 +1993,13 @@
       const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip });
       const log = [...(config.autoLog || [])];
       const note = (text) => log.unshift({ at: new Date().toISOString(), text });
+      // Aviso que só pede Enter (ex.: o do auto mode na reserva) trava o agente: aperta Enter.
+      for (const a of result.team.filter((x) => x.running && x.status !== 'working')) {
+        const r = await Link.api(`/api/agents/${a.id}`);
+        if (r.error || r.menu?.options?.length || !Fallback.noticeOnScreen(r.screen)) continue;
+        const k = await Link.api(`/api/agents/${a.id}/keys`, { key: 'enter' });
+        note(k.error ? `${a.name} parado num aviso; não deu para apertar Enter (${errText(k.error)})` : `${a.name} estava parado num aviso que só pedia Enter: apertei`);
+      }
       for (const x of d.actions) {
         if (x.kind === 'wake') {
           const r = await Link.api(`/api/agents/${x.id}/message`, { text: Auto.wakeText() });
@@ -2193,6 +2215,41 @@
     render();
     refreshTokens(true);
   });
+  // ---------- Atualização da Central (um clique) ----------
+  let upd = null;
+  let updBusy = false;
+  async function checkUpdate() {
+    if (!window.central.updateCheck || updBusy) return;
+    upd = await window.central.updateCheck().catch(() => null);
+    const b = $('#update');
+    if (!b) return;
+    b.classList.toggle('hidden', !upd?.available);
+    if (upd?.available) b.textContent = `⬆ Atualizar Central (${upd.log.length})`;
+  }
+  if (window.central.updateCheck) {
+    setTimeout(checkUpdate, 15000);
+    setInterval(checkUpdate, 30 * MIN);
+    window.central.onUpdateStep?.((step) => {
+      $('#update').textContent = `⏳ ${step}…`;
+    });
+    $('#update').addEventListener('click', async () => {
+      if (updBusy || !upd?.available) return;
+      if (!confirm(`Atualizar a Central?\n\nNovidades:\n${upd.log.map((l) => `• ${l.replace(/^\w+ /, '')}`).join('\n')}\n\nA Central baixa, testa, reinstala e abre de novo sozinha.`)) return;
+      updBusy = true;
+      const b = $('#update');
+      b.disabled = true;
+      const r = await window.central.updateApply();
+      if (r.ok) {
+        b.textContent = '✔️ Reinstalando: a Central fecha e abre de novo';
+        return;
+      }
+      updBusy = false;
+      b.disabled = false;
+      b.textContent = '⬆ Tentar atualizar de novo';
+      toast(`A atualização parou em "${r.step}": ${r.error}. Nada mudou no app instalado. Detalhes em ${r.logFile}.`, true);
+    });
+  }
+
   $('#reload').addEventListener('click', async () => {
     await readFiles();
     await refreshLive();

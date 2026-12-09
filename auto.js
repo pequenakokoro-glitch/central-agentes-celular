@@ -6,11 +6,11 @@
   const MIN = 60 * 1000;
   const DEFAULTS = { enabled: false };
   const WAKE_EVERY = 10 * MIN;
-  const NUDGE_EVERY = 10 * MIN;
+  const NUDGE_EVERY = 5 * MIN;
   const CARD_RETRY = 30 * MIN;
   const RESUME_TTL = 12 * 60 * MIN; // card reenviado como recado: o estado dele não muda, não repetir logo
   const REPLY_GRACE = 1 * MIN;
-  const GIVE_GAP = 10 * MIN; // depois de entregar um card a alguém, espera ele pegar antes de mandar outro
+  const GIVE_GAP = 2 * MIN; // depois de entregar um card a alguém, dá 2 min para ele pegar antes de mandar outro
   const ASK_GRACE = 2 * MIN;
   const IDLE_LONG = 3 * MIN; // alguém livre sem card há tanto tempo: avisa mesmo com a coordenadora ocupada
   const QUEUED_STALE = 5 * MIN; // card "na fila" com o agente parado: a entrega se perdeu // deixa o encaminhamento para a coordenação agir antes
@@ -20,7 +20,7 @@
 
   // rows: [{id,name,running,status,attention,menu,runningCard}]; cards: [{id,title,column,run}]
   // state: {seen:{id:at}, cards:{cardId:at}, wakeAt, nudgeAt}
-  function decide({ rows, cards, coordinatorId, config, state, now, skip = new Set() }) {
+  function decide({ rows, cards, coordinatorId, config, state, now, skip = new Set(), attention = [] }) {
     const cfg = { ...DEFAULTS, ...(config || {}) };
     const st = { seen: {}, cards: {}, wakeAt: 0, nudgeAt: 0, ...(state || {}) };
     const seen = {};
@@ -79,7 +79,7 @@
     const lines = rows.filter((a) => a.id !== coordinatorId).map((a) => [a.name, cards.filter((c) => c.column === a.id).length]).filter(([, n]) => n > 1);
     // Qualquer card terminado conta (mesmo um só e sem mais nada previsto): alguém tem de fazer commit, push e Done.
     const finished = cards.filter((c) => c.column !== 'done' && c.column !== 'me' && c.run?.state === 'review' && !HOLD.test(c.title || '')).length;
-    const needs = (idleNoCard.length && (todo || lines.length)) || finished > 0;
+    const needs = (idleNoCard.length && (todo || lines.length)) || finished > 0 || attention.length > 0;
     // Coordenadora parada com uma pergunta para a dona há 5 min: a dona não é intermediária.
     let asking = false;
     if (coord && coord.running && !coord.menu && coord.status === 'calling' && coord.attention === 'question') {
@@ -88,16 +88,17 @@
     }
     const busyButNeeded = coord && coord.status === 'working' && longIdle && (todo || lines.length);
     if (coord && coord.running && !coord.menu && (((free(coord) || asking) && (needs || asking)) || busyButNeeded) && now - (st.nudgeAt || 0) >= NUDGE_EVERY) {
-      const text = nudgeText(idleNoCard, lines, todo, finished);
+      const text = nudgeText(idleNoCard, lines, todo, finished, attention);
       actions.push({ kind: 'nudge', id: coord.id, name: coord.name, text: asking ? text.replace('[Central]', '[Central] A dona não responde perguntas de processo: decida pelas suas instruções e pelo AGENTS.md e siga. Só aprovação de produção na Play ou gasto de dinheiro espera por ela.') : text });
       st.nudgeAt = now;
     }
     return { actions, state: { ...st, seen, queued, idleSince, cards: tried, resumed, gave } };
   }
 
-  function nudgeText(idle, lines, todo, finished = 0) {
+  function nudgeText(idle, lines, todo, finished = 0, attention = []) {
     const queues = [...lines.map(([n, k]) => `${n} ${k}`), todo ? `To do ${todo}` : ''].filter(Boolean).join(', ');
     const parts = ['[Central]'];
+    if (attention.length) parts.push(`Atenção agora tem ${attention.length} ${attention.length === 1 ? 'item' : 'itens'}: trate todos até zerar (cada um sai da lista quando resolvido; use attention_now para ver a lista atual).\n${attention.slice(0, 10).map((a, i) => `${i + 1}. ${a.text}${a.hint ? ` → ${a.hint}` : ''}`).join('\n')}${attention.length > 10 ? `\n… e mais ${attention.length - 10}.` : ''}\n`);
     if (idle.length) parts.push(`Livres sem card: ${idle.join(', ')}. Filas: ${queues}. Distribua agora: passar card é trabalho seu (um card para cada livre, na ordem de docs/RELEASES.md; quem é da mesma função pode pegar da fila do colega), sem esperar a dona.`);
     if (finished) parts.push(`${finished} ${finished === 1 ? 'card terminado' : 'cards terminados'} (revisar) nas colunas: confira, faça commit e push do que falta e mova para Done; o que já não vale, mova para Done com o motivo.`);
     parts.push('Card que depende de algo: escreva o motivo no título com [espera: …].');

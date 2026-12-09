@@ -1398,3 +1398,5 @@ table.agents td.n {
 .drawer .keys { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .drawer details { margin-top: 8px; }
 .drawer details > summary { cursor: pointer; font-weight: 600; }
+.notif-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 6px 0; }
+.notif-line > span:first-child { min-width: 110px; font-weight: 600; }

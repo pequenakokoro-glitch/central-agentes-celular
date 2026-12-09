@@ -7,7 +7,7 @@
 const Team = (() => {
   const REPLY_MARK = '[Mini Office reply]';
 
-  function create({ api, files, getConfig, setConfig }) {
+  function create({ api, files, getConfig, setConfig, attention = () => [] }) {
     const agents = () => files()?.agents || [];
     const byId = (id) => agents().find((a) => a.id === id) || null;
 
@@ -145,6 +145,13 @@ const Team = (() => {
         return ok(note_id ? (body.trim() ? 'Note updated.' : 'Note deleted.') : `Note created: ${r.id || ''}`);
       },
 
+      // A lista "Atenção agora" da Central, para a coordenadora tratar até zerar.
+      async attention_now(me) {
+        if (me.id !== 'dona' && !isCoordinator(me)) return fail('Coordinator only.');
+        const items = attention();
+        if (!items.length) return ok('Atenção agora: vazia. Nada pendente. 🎉');
+        return ok(`Atenção agora (${items.length}). Trate um por um até zerar; cada item sai sozinho quando resolvido:\n${items.map((x, i) => `${i + 1}. ${x.text}${x.agentId ? ` [agente ${x.agentId}]` : ''}${x.cardId ? ` [card ${x.cardId}]` : ''}${x.hint ? ` → ${x.hint}` : ''}`).join('\n')}`);
+      },
       async answer_permission(me, { agent_id, option }) {
         if (!isCoordinator(me)) return fail('Only the coordinator can answer permission menus.');
         if (getConfig().relay?.enabled === false || getConfig().relay?.approvals === false) return fail('The user turned off permission answers by the coordinator in the Central.');

@@ -430,10 +430,8 @@
     }
     if (done.length) {
       toast(done.join(' · '));
-      if (config.notify !== false) {
-        window.central.notify('Reserva de IA', done.join('\n'));
-        phonePush('Reserva de IA', done.join('\n'), 'reserva');
-      }
+      if (config.notify !== false) window.central.notify('Reserva de IA', done.join('\n'));
+      phonePush('Reserva de IA', done.join('\n'), 'reserva');
       refreshLive();
       for (const fn of after) fn().catch(() => {});
     }
@@ -441,7 +439,7 @@
 
   // ---------- Alertas (notificação do sistema) ----------
   function alertIfNeeded() {
-    if (!result || config.notify === false) return;
+    if (!result || (config.notify === false && config.phonePush === false)) return;
     const now = Date.now();
     const items = [];
     for (const a of result.attention) if (a.level === 'high') items.push({ key: `att:${a.key}:${a.agentId || a.url || ''}`, text: attentionText(a) });
@@ -459,46 +457,68 @@
     const title = fresh.length === 1 ? 'Central dos Agentes' : `Central dos Agentes · ${fresh.length} alertas`;
     const body = fresh.map((i) => i.text).slice(0, 4).join('\n');
     phonePush(title, body);
-    if (!document.hidden) return paintBadge();
+    if (!document.hidden || config.notify === false) return paintBadge();
     window.central.notify(title, body);
   }
-  // Celular: ligar as notificações (Web Push vindo do PC).
-  function pushBox() {
-    const box = section('🔔 Notificações neste celular', h('span', { class: 'count' }, '…'));
-    const status = h('p', { class: 'hint' }, 'Conferindo…');
-    const actions = h('div', { class: 'row-actions' });
-    box.append(status, actions);
-    const paint = async () => {
-      const s = await window.central.pushState().catch(() => ({ state: 'unsupported' }));
-      const count = box.querySelector('.count');
-      count.textContent = { on: 'ligadas', off: 'desligadas', denied: 'bloqueadas', unsupported: '—' }[s.state];
-      status.textContent = {
-        on: 'Ligadas: quando alguém espera você, um risco alto aparece ou a reserva muda, o PC avisa aqui, mesmo com a Central do celular fechada. O ícone da notificação é o da Central.',
-        off: 'Desligadas. Ligue para receber os avisos da Central mesmo com ela fechada (o PC precisa estar ligado com a Central aberta).',
-        denied: 'O navegador bloqueou as notificações da Central. Libere em Configurações do Android → Apps → Chrome (ou a Central) → Notificações, e volte aqui.',
-        unsupported: 'Este navegador não recebe notificações. No iPhone: abra pela tela de início (Compartilhar → Adicionar à Tela de Início).',
-      }[s.state];
-      actions.replaceChildren(
-        ...(s.state === 'on'
-          ? [btn('Mandar um teste', async () => toast((await window.central.pushTest()).sent ? 'Teste enviado: deve chegar em segundos.' : 'O PC não conseguiu mandar. A Central está aberta no PC?', false), 'small'), btn('Desligar', async () => (await window.central.pushDisable(), paint()), 'small')]
-          : s.state === 'off'
-            ? [btn('🔔 Ligar notificações', async () => {
-                const r = await window.central.pushEnable().catch((e) => ({ error: e.message }));
-                if (r.error) toast(r.error === 'denied' ? 'Sem permissão para notificar.' : `Não deu para ligar (${r.error}).`, true);
-                else toast('Notificações ligadas. Mande um teste.');
-                paint();
-              }, 'primary')]
-            : []),
-      );
+  // Notificações: PC e celular ligam e desligam cada um por si (os dois, só um ou nenhum).
+  // PC: notificação do sistema (config.notify). Celular: Web Push que o PC manda (config.phonePush)
+  // para os celulares inscritos; no celular, ligar também inscreve este aparelho.
+  function notifyBox() {
+    const box = section('🔔 Notificações');
+    const pcOn = config.notify !== false;
+    const phoneOn = config.phonePush !== false;
+    const setCfg = async (patch) => {
+      config = await window.central.setConfig(patch);
+      render();
     };
-    if (window.central.pushState) paint();
-    else status.textContent = 'Só no celular.';
+    const pcLine = h('div', { class: 'notif-line' },
+      h('span', {}, '💻 No PC'),
+      h('span', { class: `run ${pcOn ? 'r-review' : 'r-stopped'}` }, pcOn ? 'ligadas' : 'desligadas'),
+      btn(pcOn ? 'Desligar' : 'Ligar', () => setCfg({ notify: !pcOn }), 'small'));
+    const phoneState = h('span', { class: 'hint' }, '');
+    const phoneLine = h('div', { class: 'notif-line' },
+      h('span', {}, '📱 No celular'),
+      h('span', { class: `run ${phoneOn ? 'r-review' : 'r-stopped'}` }, phoneOn ? 'ligadas' : 'desligadas'),
+      btn(phoneOn ? 'Desligar' : 'Ligar', async () => {
+        if (!phoneOn && window.central.pushEnable) {
+          const r = await window.central.pushEnable().catch((e) => ({ error: e.message }));
+          if (r.error) return toast(r.error === 'denied' ? 'O celular não deu permissão para notificar. Libere nas configurações do Android → Chrome → Notificações.' : `Não deu para ligar neste celular (${r.error}).`, true);
+        }
+        await setCfg({ phonePush: !phoneOn });
+      }, 'small'),
+      phoneState);
+    box.append(pcLine, phoneLine, h('p', { class: 'hint' }, 'Avisam quando alguém espera você, um risco alto aparece, a reserva muda ou a coordenação não resolve a tempo. O do celular chega mesmo com a Central do celular fechada (o PC precisa estar com a Central aberta).'));
+    const extra = h('div', { class: 'row-actions' });
+    box.append(extra);
+    (async () => {
+      if (window.CENTRAL_PHONE && window.central.pushState) {
+        const st = await window.central.pushState().catch(() => ({ state: 'unsupported' }));
+        if (st.state === 'denied') phoneState.textContent = 'Este celular bloqueou as notificações: libere em Configurações → Apps → Chrome → Notificações.';
+        else if (st.state === 'unsupported') phoneState.textContent = 'Este navegador não recebe notificações (no iPhone, abra pela tela de início).';
+        else if (st.state === 'off' && phoneOn) {
+          phoneState.textContent = 'Este celular ainda não está inscrito.';
+          extra.append(btn('Inscrever este celular', async () => {
+            const r = await window.central.pushEnable().catch((e) => ({ error: e.message }));
+            toast(r.error ? `Não deu (${r.error}).` : 'Inscrito.', !!r.error);
+            render();
+          }, 'small primary'));
+        } else if (st.state === 'on') phoneState.textContent = 'Este celular está inscrito.';
+      } else if (window.central.push) {
+        const k = await window.central.push({ op: 'key' }).catch(() => ({}));
+        phoneState.textContent = k.count ? `${k.count} celular(es) inscrito(s).` : 'Nenhum celular inscrito: abra a Central no celular e ligue lá.';
+      }
+      if (phoneOn && (window.central.pushTest || window.central.push))
+        extra.append(btn('Mandar um teste para o celular', async () => {
+          const r = window.central.pushTest ? await window.central.pushTest() : await window.central.push({ op: 'send', title: 'Central dos Agentes', body: 'Teste: as notificações da Central chegam neste celular. 🎉', tag: 'teste' });
+          toast(r?.sent ? 'Teste enviado: deve chegar em segundos.' : 'Nenhum celular recebeu. Inscreva o celular pela Central do celular.', !r?.sent);
+        }, 'small'));
+    })();
     return box;
   }
 
   // Celular: o PC manda o aviso por Web Push (chega mesmo com a Central do celular fechada).
   function phonePush(title, body, tag) {
-    if (window.CENTRAL_PHONE || !window.central.push) return;
+    if (window.CENTRAL_PHONE || !window.central.push || config.phonePush === false) return;
     window.central.push({ op: 'send', title, body, tag }).catch(() => {});
   }
   function paintBadge() {
@@ -509,6 +529,24 @@
   // ---------- Textos ----------
   const STATUS = { working: 'trabalhando', idle: 'livre', calling: 'esperando você', away: 'fora', unknown: '—' };
 
+  // "Atenção agora" em texto, com a dica do que fazer: para a coordenadora (attention_now e cobrança).
+  const ATT_HINT = {
+    approval: 'responda com answer_permission',
+    question: 'decida pelas regras e responda com send_task',
+    reply: 'leia a resposta e passe o próximo passo',
+    stuck: 'veja a tela; reenvie ou reinicie a sessão',
+    prFailing: 'mande corrigir o CI',
+    cardStopped: 'reenvie o card ou mova com o motivo',
+    cardReview: 'confira, commit, push e mova para Done',
+    cardLong: 'pergunte o que falta ou divida o card',
+    idleWithCards: 'entregue o próximo card da coluna',
+    awayWithCards: 'ligue o agente ou passe os cards para outro',
+    mine: 'resolva o que der sem a dona; peça só aprovação',
+    oldTodo: 'distribua ou feche os cards antigos de A fazer',
+  };
+  function attentionItems() {
+    return (result?.attention || []).map((a) => ({ key: a.key, level: a.level, text: attentionText(a), agentId: a.agentId || null, cardId: a.cardId || null, hint: ATT_HINT[a.key] || '' }));
+  }
   function attentionText(a) {
     const v = a.vars || {};
     switch (a.key) {
@@ -1207,6 +1245,52 @@
     } catch {}
   }
 
+  // Segurar a barra de espaço = falar (no PC); soltar = para e vira texto. Toque rápido = espaço normal.
+  // Enter envia. Fica no documento (não no campo) porque o painel se redesenha sozinho.
+  let spaceHold = null;
+  const editable = (el) => el && (el.matches('input, select, [contenteditable="true"]') || (el.matches('textarea') && !el.matches('textarea.composer')));
+  document.addEventListener(
+    'keydown',
+    (ev) => {
+      if (ev.code !== 'Space' || !drawerId || !localVoice() || ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey) return;
+      const t = document.activeElement;
+      const inComposer = t?.matches?.('textarea.composer');
+      if (!inComposer && (editable(t) || t?.matches?.('button, a'))) return;
+      const ta = $('#drawer textarea.composer');
+      const mic = $('#drawer button.mic');
+      if (!ta || !mic) return;
+      ev.preventDefault();
+      if (ev.repeat || spaceHold) return;
+      spaceHold = { inComposer, timer: setTimeout(() => {
+        if (!spaceHold) return;
+        spaceHold.rec = true;
+        ta.focus();
+        if (!voice) startVoice(ta, mic);
+      }, 350) };
+    },
+    true,
+  );
+  document.addEventListener(
+    'keyup',
+    (ev) => {
+      if (ev.code !== 'Space' || !spaceHold) return;
+      ev.preventDefault();
+      const hold = spaceHold;
+      spaceHold = null;
+      clearTimeout(hold.timer);
+      if (hold.rec) {
+        if (voice) stopVoice();
+        return;
+      }
+      const ta = $('#drawer textarea.composer');
+      if (hold.inComposer && ta) {
+        ta.setRangeText(' ', ta.selectionStart, ta.selectionEnd, 'end');
+        drawerDraft = ta.value;
+      }
+    },
+    true,
+  );
+
   const KEYS = [['up', '↑'], ['down', '↓'], ['enter', '⏎'], ['esc', 'Esc'], ['tab', 'Tab'], ['shiftTab', '⇧Tab'], ['ctrlC', '^C']];
   let drawerDraft = '';
   let drawerSent = []; // o que você mandou e ainda não apareceu na conversa
@@ -1304,7 +1388,7 @@
       });
       const mic = Recognition || localVoice() ? h('button', { type: 'button', class: 'mic', title: 'Falar (a fala vira texto no campo; confira e envie)', 'aria-label': 'Microfone' }, '🎤') : null;
       if (mic) mic.addEventListener('click', () => (voice ? stopVoice() : startVoice(ta, mic)));
-      say.append(h('div', { class: 'composer-row' }, ta, mic, h('button', { type: 'submit', class: 'primary send' }, 'Enviar')), h('div', { class: 'say-row' }, h('span', { class: 'hint' }, 'Enter envia · Shift+Enter quebra a linha · comandos como /clear vão direto para a tela')));
+      say.append(h('div', { class: 'composer-row' }, ta, mic, h('button', { type: 'submit', class: 'primary send' }, 'Enviar')), h('div', { class: 'say-row' }, h('span', { class: 'hint' }, `${localVoice() ? 'Segure espaço para falar · ' : ''}Enter envia · Shift+Enter quebra a linha · /clear vai direto para a tela`)));
       say.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         stopVoice(false);
@@ -1487,12 +1571,10 @@
       const input = h('input', { type: 'number', min: '0', step: g.step, name: key, value: goals[key] ?? '', 'aria-label': g.label });
       form.append(h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, g.label), h('span', { class: 'goal-input' }, input, h('span', { class: 'unit' }, g.unit)), h('span', { class: `goal-now ${cur ? (cur.ok ? 'ok' : 'bad') : ''}` }, cur ? `agora: ${fmtGoal(cur, cur.value)} ${cur.ok ? '✓' : '!'}` : '')));
     }
-    const notify = h('input', { type: 'checkbox', id: 'g-notify', checked: config.notify !== false || null });
     const sound = h('input', { type: 'checkbox', id: 'g-sound', checked: config.sound !== false || null });
     const autoDoneBox = h('input', { type: 'checkbox', id: 'g-autodone', checked: config.autoDone || null });
     const coord = h('select', { id: 'g-coord' }, h('option', { value: '' }, 'Automático (cargo com "coordena…")'), ...officeAgents().map((a) => h('option', { value: a.id, selected: a.id === config.coordinator || null }, a.name)));
     form.append(
-      h('label', { class: 'check' }, notify, ' Avisar com notificação do sistema quando a janela estiver em segundo plano (pedidos de aprovação, riscos altos e metas fora)'),
       h('label', { class: 'check' }, autoDoneBox, ' Não espero minha revisão: card que o agente terminou vai sozinho para Concluído (menos os de espera da coordenação)'),
       boardWriteMissing ? h('p', { class: 'hint bad' }, 'O seu Mini Office ainda não deixa mover nem criar cards pela conexão (falta a atualização). Concluir sozinho, "+ Card" e mover cards voltam a funcionar quando ele for atualizado.') : '',
       h('label', { class: 'check' }, sound, ' Tocar os sons do Mini Office (terminou, pergunta ou pedido de permissão)', ' ', btn('▶ Ouvir', () => { chime('reply'); setTimeout(() => chime('urgent'), 700); }, 'small')),
@@ -1506,7 +1588,7 @@
         const v = form.elements[key].value.trim();
         if (v !== '') next[key] = Number(v);
       }
-      config = await window.central.setConfig({ goals: next, notify: notify.checked, sound: sound.checked, autoDone: autoDoneBox.checked, coordinator: coord.value || null });
+      config = await window.central.setConfig({ goals: next, sound: sound.checked, autoDone: autoDoneBox.checked, coordinator: coord.value || null });
       document.activeElement?.blur();
       toast('Metas salvas.');
       render();
@@ -1523,8 +1605,8 @@
         await readFiles();
       }, 'small')),
     );
-    if (window.CENTRAL_PHONE) view.append(pushBox(), box, autoBox(), relayBox(), cleanBox(), fallbackBox());
-    else view.append(box, autoBox(), relayBox(), cleanBox(), fallbackBox(), phoneBox(), dataBox);
+    if (window.CENTRAL_PHONE) view.append(notifyBox(), box, autoBox(), relayBox(), cleanBox(), fallbackBox());
+    else view.append(notifyBox(), box, autoBox(), relayBox(), cleanBox(), fallbackBox(), phoneBox(), dataBox);
   }
 
   function fallbackBox() {
@@ -2077,7 +2159,7 @@
       const rowsById = new Map((result.rows || []).map((r) => [r.id, r]));
       const rows = result.team.map((a) => ({ ...a, runningCard: rowsById.get(a.id)?.runningCard || null }));
       const skip = new Set([...Object.keys(config.fallbackState || {}), ...cleaning()]);
-      const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip });
+      const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip, attention: attentionItems().filter((a) => a.level !== 'low') });
       const log = [...(config.autoLog || [])];
       const note = (text) => log.unshift({ at: new Date().toISOString(), text });
       // Aviso que só pede Enter (ex.: o do auto mode na reserva) trava o agente: aperta Enter.
@@ -2097,7 +2179,7 @@
           note(r.error ? `${x.name} livre: não deu para entregar "${x.title.slice(0, 60)}" (${errText(r.error)})` : `${x.name} livre: entreguei "${x.title.slice(0, 70)}"`);
         } else if (x.kind === 'nudge') {
           const r = await Link.api(`/api/agents/${x.id}/message`, { text: x.text });
-          note(r.error ? `Não deu para avisar ${x.name} (${errText(r.error)})` : `Avisei ${x.name}: ${x.text.split('. Distribua')[0].replace('[Central] ', '')}`);
+          note(r.error ? `Não deu para avisar ${x.name} (${errText(r.error)})` : `Avisei ${x.name}: ${x.text.split(/\. Distribua|\n/)[0].replace('[Central] ', '').slice(0, 160)}`);
         }
       }
       if (d.actions.length || JSON.stringify(d.state) !== JSON.stringify(config.autoState || {})) {
@@ -2157,9 +2239,9 @@
         log.unshift({ at: new Date().toISOString(), text: r.error ? `Não deu para avisar ${coord.name} (${names}): ${errText(r.error)}` : `${names} → ${coord.name}` });
         if (r.error) for (const it of d.send) delete d.state.sent[it.id]; // tenta de novo no próximo ciclo
       }
-      if (d.escalate.length && config.notify !== false) {
+      if (d.escalate.length) {
         const msg = `${d.escalate.map((x) => x.name).join(', ')}: ${coord.name} não resolveu em ${relayCfg().escalate} min.`;
-        window.central.notify('Ainda esperando você', msg);
+        if (config.notify !== false) window.central.notify('Ainda esperando você', msg);
         phonePush('Ainda esperando você', msg, 'esperando');
       }
       config = await window.central.setConfig({ relayState: d.state, relayLog: log.slice(0, 30) });
@@ -2359,7 +2441,7 @@
   });
 
   // Ferramentas de equipe de quem está na reserva (bin/mcp-equipe.js -> ponte -> aqui).
-  const teamTools = Team.create({ api: (p, b) => Link.api(p, b), files: () => files, getConfig: () => config, setConfig: async (patch) => (config = await window.central.setConfig(patch)) });
+  const teamTools = Team.create({ api: (p, b) => Link.api(p, b), files: () => files, getConfig: () => config, setConfig: async (patch) => (config = await window.central.setConfig(patch)), attention: () => attentionItems() });
   window.central.onBridge?.((payload) => (Link.status() === 'on' ? teamTools.call(payload) : Promise.resolve({ error: errText('offline') })));
   window.central.paths?.().then((p) => (paths = p));
 

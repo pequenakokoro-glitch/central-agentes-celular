@@ -17,7 +17,7 @@
   const ACK_AGAIN = 10 * MIN;
   const WAKE_AGENT = 10 * MIN; // agente fora com card: chama e entrega (um por vez)
   // Itens do Atenção agora que a própria Central resolve (sem gastar token); o resto é da coordenação.
-  const CENTRAL_KEYS = new Set(['reply', 'idleWithCards', 'awayWithCards']); // card parado no meio: a Central reenvia, mas a coordenação também vê (pode ser Done ou espera)
+  const CENTRAL_KEYS = new Set(['reply']); // o resto a Central tenta, mas a coordenação também vê (o card pode estar em espera, ou ser Done)
   const QUEUED_STALE = 5 * MIN; // card "na fila" com o agente parado: a entrega se perdeu // deixa o encaminhamento para a coordenação agir antes
 
   const HOLD = /^\s*\[(espera|pausad|aguard|bloquead)|bloquead|n[aã]o (come[cç]|inici)/i;
@@ -126,7 +126,9 @@
     }
     // Ocupada (ex.: lendo recados) não é motivo para o Atenção agora ou quem está parado esperarem: avisa a cada 5 min.
     const busyButNeeded = coord && coord.status === 'working' && (attention.length > 0 || (longIdle && (todo || lines.length)));
-    if (coord && coord.running && !coord.menu && (((free(coord) || asking) && (needs || asking)) || busyButNeeded) && now - (st.nudgeAt || 0) >= NUDGE_EVERY) {
+    // Para a coordenação, card "em andamento" na coluna dela não conta: livre é estar parada no prompt.
+    const coordFree = coord && !skip.has(coord.id) && (coord.status === 'idle' || (coord.status === 'calling' && coord.attention === 'reply'));
+    if (coord && coord.running && !coord.menu && (((coordFree || asking) && (needs || asking)) || busyButNeeded) && now - (st.nudgeAt || 0) >= NUDGE_EVERY) {
       const text = nudgeText(idleNoCard, lines, todo, finished, attention);
       actions.push({ kind: 'nudge', id: coord.id, name: coord.name, text: asking ? text.replace('[Central]', '[Central] A dona não responde perguntas de processo: decida pelas suas instruções e pelo AGENTS.md e siga. Só aprovação de produção na Play ou gasto de dinheiro espera por ela.') : text });
       st.nudgeAt = now;

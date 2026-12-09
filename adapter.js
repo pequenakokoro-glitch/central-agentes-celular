@@ -1,0 +1,122 @@
+// Celular: a mesma tela da Central (app.js), falando com a Central do PC em vez do Mini Office.
+// link.js faz o transporte (WebRTC + HMAC) até o PC; aqui a gente adapta:
+// - window.central: dados, ajustes e avisos vêm do PC;
+// - Link.api(path): vira um pedido "/api" para o PC, que repassa ao Mini Office.
+// O par (id do PC + token) vem do QR code no "#" do link e fica guardado só neste aparelho.
+'use strict';
+
+(() => {
+  window.CENTRAL_PHONE = true;
+  const PAIR_KEY = 'central-pair';
+
+  function readPair() {
+    const hash = new URLSearchParams(location.hash.slice(1));
+    if (hash.get('h') && hash.get('k')) {
+      const pair = { h: hash.get('h'), k: hash.get('k') };
+      localStorage.setItem(PAIR_KEY, JSON.stringify(pair));
+      history.replaceState(null, '', location.pathname);
+      return pair;
+    }
+    try {
+      const saved = JSON.parse(localStorage.getItem(PAIR_KEY) || 'null');
+      return saved?.h && saved?.k ? saved : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const raw = { api: Link.api, status: Link.status, start: Link.start, on: Link.on };
+  let hello = null;
+  let changed = () => {};
+  const statusListeners = [];
+
+  // Status que a tela vê: "on" só com o PC conectado E o Mini Office ao vivo lá.
+  const shown = () => (raw.status() !== 'on' ? (raw.status() === 'denied' ? 'denied' : 'connecting') : hello?.live ? 'on' : 'off');
+
+  async function loadHello() {
+    const r = await raw.api('/hello');
+    if (!r.error) hello = r;
+    return hello;
+  }
+
+  Link.start = () => {}; // quem conecta é o adaptador, com o par do QR
+  Link.status = shown;
+  Link.api = (path, body) => raw.api('/api', { path, body: body || null });
+  Link.on = (type, fn) => (type === 'status' ? statusListeners.push(fn) : raw.on(type, fn));
+
+  raw.on('status', async (s) => {
+    if (s === 'on') {
+      await loadHello();
+      changed();
+    }
+    if (s === 'denied') {
+      localStorage.removeItem(PAIR_KEY);
+      showPairing('O código mudou no PC. Escaneie o QR code de novo.');
+    }
+    statusListeners.forEach((fn) => fn(shown()));
+  });
+  raw.on('event', async (event) => {
+    if (event !== 'changed') return;
+    const before = hello?.live;
+    await loadHello();
+    changed();
+    if (before !== hello?.live) statusListeners.forEach((fn) => fn(shown()));
+  });
+
+  const empty = { dir: '', exists: true, readAt: new Date().toISOString(), me: { name: '' }, agentOrder: [], agents: [], offices: [], clock: {}, usage: {}, remote: null, remoteEnabled: true };
+
+  window.central = {
+    read: async () => (hello || (raw.status() === 'on' && (await loadHello())) || {}).files || empty,
+    config: async () => (hello || {}).config || {},
+    setConfig: async (patch) => {
+      const r = await raw.api('/config', patch);
+      if (r.error) throw new Error(r.error);
+      if (hello) hello.config = r;
+      return r;
+    },
+    notify: async (title, body) => {
+      try {
+        if (Notification.permission === 'granted') new Notification(title, { body, icon: 'icon-192.png' });
+      } catch {}
+      if (navigator.vibrate) navigator.vibrate([120, 60, 120]);
+      return true;
+    },
+    openExternal: async (url) => window.open(url, '_blank', 'noopener'),
+    copy: async (text) => navigator.clipboard?.writeText(text),
+    which: async () => null,
+    onChanged: (fn) => (changed = fn),
+  };
+
+  function showPairing(text) {
+    let el = document.getElementById('pairing');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'pairing';
+      el.className = 'pairing';
+      document.body.append(el);
+    }
+    el.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'card';
+    const h = document.createElement('h2');
+    h.textContent = 'Conectar ao PC';
+    const p = document.createElement('p');
+    p.textContent = text || 'No PC, abra a Central dos Agentes → Metas e alertas → Celular e escaneie o QR code com a câmera.';
+    box.append(h, p);
+    el.append(box);
+  }
+
+  const pair = readPair();
+  if (!pair) showPairing();
+  else raw.start(pair);
+
+  // Aviso no celular quando alguém espera você (precisa da permissão, pedida no primeiro toque).
+  document.addEventListener(
+    'click',
+    () => {
+      if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+    },
+    { once: true },
+  );
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+})();

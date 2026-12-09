@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <title>Central dos Agentes</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#1a1b1e" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" href="icon-192.png" />
+    <link rel="apple-touch-icon" href="icon-192.png" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">▦</span>
+        <div>
+          <h1>Central dos Agentes</h1>
+          <div class="sub" id="sub"></div>
+        </div>
+      </div>
+      <div class="top-mid">
+        <select id="office" aria-label="Escritório"></select>
+        <div class="period" role="group" aria-label="Período">
+          <button type="button" data-days="1">Hoje</button>
+          <button type="button" data-days="7">7 dias</button>
+          <button type="button" data-days="30">30 dias</button>
+        </div>
+      </div>
+      <div class="top-right">
+        <span id="link" class="link-pill" role="status"></span>
+        <button type="button" id="copy" class="ghost" title="Copia um resumo em texto para colar onde quiser">⧉ Copiar relatório</button>
+        <button type="button" id="reload" class="ghost" title="Ler os dados de novo">↻</button>
+      </div>
+    </header>
+    <nav class="tabs" role="tablist" id="tabs">
+      <button type="button" role="tab" data-tab="overview">Visão geral</button>
+      <button type="button" role="tab" data-tab="agents">Agentes</button>
+      <button type="button" role="tab" data-tab="board">Quadro</button>
+      <button type="button" role="tab" data-tab="improve">Riscos e melhorias</button>
+      <button type="button" role="tab" data-tab="goals">Metas e alertas</button>
+    </nav>
+    <main id="view"></main>
+    <aside id="drawer" class="drawer hidden" aria-label="Detalhes do agente"></aside>
+    <div id="toast" class="toast hidden" role="status"></div>
+    <script src="metrics.js"></script>
+    <script src="link.js"></script>
+    <script src="fallback.js"></script>
+    <script src="team.js"></script>
+    <script src="adapter.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

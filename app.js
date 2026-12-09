@@ -1,0 +1,1300 @@
+// Central dos Agentes: a tela.
+// Histórico (quadro, horas, consumo da conta) vem dos arquivos do Mini Office; status ao vivo,
+// tokens e ações vêm da porta do celular do Mini Office (Link). Sem ela, fica em "só leitura".
+'use strict';
+
+(() => {
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const MIN = 60000;
+  const HOUR = 60 * MIN;
+  const DAY = 24 * HOUR;
+  const IDLE_KEYS = new Set(['idle', 'waiting', 'arrived']);
+
+  // ---------- Estado ----------
+  let files = null; // o que o main leu da pasta do Mini Office
+  let config = {};
+  let live = null; // /api/state
+  let liveBoards = null; // /api/boards
+  const tokens = { today: new Map(), week: new Map(), at: 0 };
+  const waitingSince = new Map();
+  let result = null;
+  let tab = 'overview';
+  let days = 7;
+  let officeCwd = null;
+  let drawerId = null;
+  let agentSort = { key: 'status', dir: 1 };
+  const notified = new Map(); // chave do alerta -> quando avisou
+
+  // ---------- Helpers ----------
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else if (k === 'text') el.textContent = v;
+      else el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    return el;
+  }
+  const btn = (text, onclick, cls = '', title, disabled = false) => h('button', { type: 'button', class: cls, onclick, title, disabled }, text);
+
+  function dur(ms) {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
+    const m = Math.round(ms / MIN);
+    if (m < 1) return '< 1 min';
+    if (m < 60) return `${m} min`;
+    const hh = Math.floor(m / 60);
+    if (hh < 48) return `${hh} h ${String(m % 60).padStart(2, '0')}`;
+    return `${Math.round(hh / 24)} dias`;
+  }
+  function tok(n) {
+    if (!n) return '0';
+    if (n < 1000) return String(n);
+    if (n < 1e6) return `${(n / 1000).toFixed(n < 1e4 ? 1 : 0)}k`;
+    return `${(n / 1e6).toFixed(n < 1e7 ? 1 : 0)}M`;
+  }
+  const num = (n, d = 0) => (n === null || n === undefined ? '—' : Number(n).toLocaleString('pt-BR', { maximumFractionDigits: d, minimumFractionDigits: 0 }));
+  const ago = (ms) => (ms === null || ms === undefined ? 'nunca' : `há ${dur(ms)}`);
+
+  function toast(text, error = false) {
+    const el = $('#toast');
+    el.textContent = text;
+    el.classList.toggle('error', error);
+    el.classList.remove('hidden');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.add('hidden'), 4500);
+  }
+
+  const ERRORS = {
+    offline: 'Sem conexão com o Mini Office. Abra o Mini Office e ligue Ajustes → Celular.',
+    timeout: 'O Mini Office demorou para responder.',
+    busy: 'Esse agente já está recebendo outra entrega.',
+    notRunning: 'Esse agente não está no escritório.',
+    noMenu: 'Não há mais um menu aberto na tela dele.',
+    menuMoved: 'A tela mudou no meio da escolha. Confira e tente de novo.',
+    noOption: 'Essa opção não está mais na tela.',
+    noWindow: 'A janela do Mini Office precisa estar aberta para isso.',
+    folderMissing: 'A pasta desse agente não existe mais.',
+    notReady: 'O agente não ficou pronto a tempo.',
+    empty: 'Escreva alguma coisa antes de mandar.',
+    noOffice: 'Escritório não encontrado.',
+    failed: 'Não deu certo. Tente de novo.',
+  };
+  const errText = (e) => ERRORS[e] || ERRORS.failed;
+
+  async function act(path, body, okText) {
+    const r = await Link.api(path, body);
+    if (r.error) {
+      toast(errText(r.error), true);
+      return null;
+    }
+    if (okText) toast(okText);
+    setTimeout(refreshLive, 600);
+    return r;
+  }
+
+  // ---------- Dados ----------
+  function offices() {
+    return (files?.offices || []).filter((o) => o.cwd);
+  }
+  function officeAgents() {
+    const order = files?.agentOrder || [];
+    const pos = (id) => {
+      const i = order.indexOf(id);
+      return i < 0 ? 1e6 : i;
+    };
+    return (files?.agents || []).filter((a) => a.cwd === officeCwd).sort((a, b) => pos(a.id) - pos(b.id));
+  }
+  function officeCards() {
+    const fromFile = offices().find((o) => o.cwd === officeCwd)?.cards || [];
+    // O quadro ao vivo traz o status da execução na hora; o arquivo traz quem concluiu.
+    const liveOffice = liveBoards?.offices?.find((o) => o.cwd === officeCwd);
+    if (!liveOffice) return fromFile;
+    const byId = new Map(fromFile.map((c) => [c.id, c]));
+    return liveOffice.cards.map((c) => ({
+      ...(byId.get(c.id) || {}),
+      id: c.id,
+      title: c.title,
+      column: c.column,
+      createdAt: c.createdAt || byId.get(c.id)?.createdAt || null,
+      doneAt: c.doneAt || byId.get(c.id)?.doneAt || null,
+      from: c.from || null,
+      hasDetails: c.hasDetails,
+      run: c.run ? { state: c.run, at: c.runAt, tokens: c.tokens } : null,
+    }));
+  }
+
+  function liveAgent(id) {
+    return live?.agents?.find((a) => a.id === id) || null;
+  }
+
+  function statusOf(a) {
+    const l = liveAgent(a.id);
+    if (!l) return { status: live ? 'away' : 'unknown', running: false };
+    if (!l.running) return { status: 'away', running: false, l };
+    const key = l.activity?.key;
+    const calling = key === 'approval' || key === 'calling' || l.attention === 'approval' || l.attention === 'question' || l.menu;
+    if (calling) return { status: 'calling', running: true, l };
+    if ((!key || IDLE_KEYS.has(key)) && !l.background) return { status: 'idle', running: true, l };
+    return { status: 'working', running: true, l };
+  }
+
+  function team() {
+    return officeAgents().map((a) => {
+      const s = statusOf(a);
+      const l = s.l;
+      let attention = l?.attention || null;
+      if (s.status === 'calling' && !attention) attention = l?.menu || l?.activity?.key === 'approval' ? 'approval' : 'question';
+      return {
+        id: a.id,
+        name: a.name,
+        profession: a.profession,
+        provider: a.provider,
+        model: a.model,
+        status: s.status,
+        running: s.running,
+        attention: s.running ? attention : null,
+        menu: !!l?.menu,
+        doing: l?.running && l.activity && !IDLE_KEYS.has(l.activity.key) ? `${l.activity.emoji || ''} ${l.activity.text || ''}`.trim() : '',
+        task: l?.task || a.task || null,
+        stuck: null,
+      };
+    });
+  }
+
+  function compute() {
+    if (!files) return;
+    const list = team();
+    const now = Date.now();
+    for (const a of list) {
+      if (a.status === 'calling') waitingSince.has(a.id) || waitingSince.set(a.id, now);
+      else waitingSince.delete(a.id);
+    }
+    result = Metrics.compute({
+      now,
+      days,
+      cards: officeCards(),
+      agents: list,
+      clock: files.clock,
+      tokensToday: tokens.today,
+      tokensWeek: tokens.week,
+      accounts: files.usage,
+      goals: config.goals || {},
+      waitingSince,
+      live: Link.status() === 'on',
+    });
+    result.team = list;
+    alertIfNeeded();
+    setTimeout(runFallback, 0);
+  }
+
+  async function readFiles() {
+    files = await window.central.read();
+    if (!officeCwd || !offices().some((o) => o.cwd === officeCwd)) {
+      const counts = offices().map((o) => [o.cwd, (files.agents || []).filter((a) => a.cwd === o.cwd).length + o.cards.length]);
+      officeCwd = config.office && offices().some((o) => o.cwd === config.office) ? config.office : counts.sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+    }
+    if (files.remote) Link.start(files.remote);
+    render();
+  }
+
+  async function refreshLive() {
+    if (Link.status() !== 'on') return;
+    const [state, boards] = await Promise.all([Link.api('/api/state'), Link.api('/api/boards')]);
+    if (!state.error) live = state;
+    if (!boards.error) liveBoards = boards;
+    render();
+    teamTools.deliverReplies(liveBoards).catch(() => {});
+    phoneChanged();
+  }
+
+  let tokensBusy = false;
+  async function refreshTokens(force = false) {
+    if (tokensBusy || Link.status() !== 'on' || (!force && Date.now() - tokens.at < 5 * MIN)) return;
+    tokensBusy = true;
+    try {
+      for (const a of officeAgents()) {
+        const r = await Link.api(`/api/agents/${a.id}`);
+        if (r.error || !r.usage) continue;
+        tokens.today.set(a.id, r.usage.today?.tokens || 0);
+        tokens.week.set(a.id, r.usage.week?.tokens || 0);
+      }
+      tokens.at = Date.now();
+    } finally {
+      tokensBusy = false;
+    }
+    render();
+  }
+
+  // ---------- Reserva quando o limite acaba ----------
+  const NAMES = { claude: 'Claude', codex: 'Codex', custom: 'IA gratuita' };
+  let paths = null;
+  const q = (p) => `'${String(p).replace(/'/g, "'\\''")}'`;
+  const launcherCommand = () => (paths ? `${paths.node} ${q(paths.launcher)} --persona {persona_file} -m {model}` : '');
+  const fbCfg = () => {
+    const cfg = { ...Fallback.DEFAULTS, ...(config.fallback || {}) };
+    if (!cfg.freeCommand) cfg.freeCommand = launcherCommand();
+    if (!Array.isArray(cfg.freeModels) || !cfg.freeModels.length) cfg.freeModels = Fallback.DEFAULTS.freeModels;
+    return cfg;
+  };
+  let fbBusy = false;
+  const fbLastTry = new Map();
+  const quotaHit = new Set();
+  let quotaAt = 0;
+
+  // Quem está na IA gratuita: a tela mostra limite do modelo? (uma olhada por minuto)
+  async function checkFreeQuota() {
+    if (Date.now() - quotaAt < MIN) return;
+    quotaAt = Date.now();
+    quotaHit.clear();
+    for (const [id, s] of Object.entries(config.fallbackState || {})) {
+      if (s.on !== 'custom') continue;
+      const r = await Link.api(`/api/agents/${id}`);
+      if (!r.error && r.agent?.running && Fallback.quotaOnScreen(r.screen)) quotaHit.add(id);
+    }
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function setTool(id, fields) {
+    const profile = await Link.api(`/api/agents/${id}/profile`);
+    if (profile.error || !profile.name) return { error: profile.error || 'failed' };
+    // O Mini Office troca o perfil inteiro: manda tudo o que já estava, só com a ferramenta nova.
+    const body = { name: profile.name, profession: profile.profession || '', instructions: profile.instructions || '', appearance: profile.appearance || undefined, provider: profile.provider, model: profile.model || '', effort: profile.effort || '', command: profile.command || '', ...fields };
+    return Link.api(`/api/agents/${id}/profile`, body);
+  }
+
+  // Antes de trocar: o card que ficou no meio e se a tela mostrava o aviso de limite.
+  async function snapshot(id) {
+    const r = await Link.api(`/api/agents/${id}`);
+    const card = officeCards().find((c) => c.column === id && c.run && ['running', 'waiting', 'stopped', 'queued'].includes(c.run.state));
+    return { tasks: (r.tasks || []).map((t) => t.text), limitOnScreen: !r.error && Fallback.quotaOnScreen(r.screen), cardId: card?.id || null };
+  }
+
+  // Depois de trocar: continua o que estava no meio, sem a pessoa precisar fazer nada.
+  async function resume(m, snap) {
+    await sleep(9000); // o Mini Office reinicia a sessão com a ferramenta nova
+    if (snap.cardId) return Link.api('/api/boards/start', { cwd: officeCwd, id: snap.cardId });
+    if (snap.limitOnScreen && m.to !== 'restore') {
+      return Link.api(`/api/agents/${m.id}/message`, { text: 'Continue exatamente de onde parou: o limite da IA anterior acabou no meio do trabalho. O que você estava fazendo está em "Onde você parou" nas suas instruções.' });
+    }
+    return null;
+  }
+
+  // Na volta para o Claude/Codex: conta o que aconteceu na reserva (a conversa paga não viu).
+  async function recap(m, s) {
+    const r = await Link.api(`/api/agents/${m.id}`);
+    const before = new Set(s.tasksAtSwitch || []);
+    const during = (r.tasks || []).map((t) => t.text).filter((t) => !before.has(t));
+    if (!during.length) return;
+    await sleep(9000);
+    const list = during.slice(0, 8).map((t) => `- ${t.slice(0, 300)}`).join('\n');
+    await Link.api(`/api/agents/${m.id}/message`, {
+      text: `[Central] Você voltou para o ${NAMES[m.fields.provider]}. Enquanto o limite estava esgotado, você trabalhou na reserva gratuita e recebeu estes pedidos:\n${list}\nConfira o estado atual (quadro, git status, arquivos) antes de seguir. Se não houver nada pendente, responda só "ok".`,
+    });
+  }
+
+  async function runFallback() {
+    if (window.CENTRAL_PHONE || fbBusy || !fbCfg().enabled || Link.status() !== 'on' || !result) return; // quem troca é a Central do PC
+    fbBusy = true;
+    const log = [...(config.fallbackLog || [])];
+    const done = [];
+    const after = [];
+    try {
+      await checkFreeQuota();
+      const byId = new Map((files?.agents || []).map((a) => [a.id, a]));
+      const agents = result.team.map((a) => ({ ...a, effort: byId.get(a.id)?.effort || '', command: byId.get(a.id)?.command || '', provider: liveAgent(a.id)?.provider || a.provider, model: liveAgent(a.id)?.model ?? a.model }));
+      const state = { ...(config.fallbackState || {}) };
+      const moves = Fallback.decide({ agents, accounts: files.usage, state, config: fbCfg(), quotaHit }).filter((m) => Date.now() - (fbLastTry.get(m.id) || 0) > 2 * MIN);
+      if (!moves.length) return;
+      for (const m of moves) {
+        fbLastTry.set(m.id, Date.now());
+        const snap = await snapshot(m.id);
+        const r = await setTool(m.id, m.fields);
+        if (r.error) {
+          log.unshift({ at: new Date().toISOString(), id: m.id, name: m.name, to: m.to, error: r.error });
+          continue;
+        }
+        const prev = state[m.id];
+        if (m.to === 'restore') {
+          delete state[m.id];
+          after.push(() => recap(m, prev || {}));
+        } else {
+          state[m.id] = { original: prev?.original || m.original, on: m.fields.provider, model: m.fields.model, at: new Date().toISOString(), tasksAtSwitch: prev?.tasksAtSwitch || snap.tasks };
+          after.push(() => resume(m, snap));
+        }
+        quotaHit.delete(m.id);
+        const why = { claudeOut: 'limite do Claude acabou', codexOut: 'limite do Codex acabou', freeOut: 'o modelo grátis bateu limite' }[m.reason] || '';
+        const text =
+          m.to === 'restore'
+            ? `${m.name} voltou para o ${NAMES[m.fields.provider] || m.fields.provider}`
+            : m.to === 'nextFree'
+              ? `${m.name} trocou para ${m.fields.model} (${why})`
+              : `${m.name} foi para ${m.to === 'custom' ? `IA gratuita (${m.fields.model})` : NAMES[m.to]} (${why})`;
+        log.unshift({ at: new Date().toISOString(), id: m.id, name: m.name, to: m.to, text });
+        done.push(text);
+      }
+      config = await window.central.setConfig({ fallbackState: state, fallbackLog: log.slice(0, 40) });
+    } finally {
+      fbBusy = false;
+    }
+    if (done.length) {
+      toast(done.join(' · '));
+      if (config.notify !== false) window.central.notify('Reserva de IA', done.join('\n'));
+      refreshLive();
+      for (const fn of after) fn().catch(() => {});
+    }
+  }
+
+  // ---------- Alertas (notificação do sistema) ----------
+  function alertIfNeeded() {
+    if (!result || config.notify === false) return;
+    const now = Date.now();
+    const items = [];
+    for (const a of result.attention) if (a.level === 'high') items.push({ key: `att:${a.key}:${a.agentId || a.url || ''}`, text: attentionText(a) });
+    for (const r of result.risks) if (r.level === 'high') items.push({ key: `risk:${r.key}:${JSON.stringify(r.vars)}`, text: riskText(r).title, daily: true });
+    for (const g of result.goals) if (!g.ok) items.push({ key: `goal:${g.key}`, text: `Meta fora: ${GOALS[g.key].label} (${fmtGoal(g, g.value)} · meta ${fmtGoal(g, g.target)})`, daily: true });
+    const active = new Set(items.map((i) => i.key));
+    for (const key of [...notified.keys()]) if (!active.has(key) && !key.startsWith('goal:') && !key.startsWith('risk:')) notified.delete(key);
+    const fresh = items.filter((i) => {
+      const at = notified.get(i.key);
+      if (at && (!i.daily || now - at < DAY)) return false;
+      notified.set(i.key, now);
+      return true;
+    });
+    if (!fresh.length || !document.hidden) {
+      if (fresh.length) paintBadge();
+      return;
+    }
+    window.central.notify(fresh.length === 1 ? 'Central dos Agentes' : `Central dos Agentes · ${fresh.length} alertas`, fresh.map((i) => i.text).slice(0, 4).join('\n'));
+  }
+  function paintBadge() {
+    const n = result ? result.attention.filter((a) => a.level === 'high').length : 0;
+    document.title = n ? `(${n}) Central dos Agentes` : 'Central dos Agentes';
+  }
+
+  // ---------- Textos ----------
+  const STATUS = { working: 'trabalhando', idle: 'livre', calling: 'esperando você', away: 'fora', unknown: '—' };
+
+  function attentionText(a) {
+    const v = a.vars || {};
+    switch (a.key) {
+      case 'approval':
+        return `${v.name} pede sua aprovação`;
+      case 'question':
+        return `${v.name} fez uma pergunta e está esperando`;
+      case 'stuck':
+        return `${v.name} parece travado`;
+      case 'prFailing':
+        return `PR #${v.n} com CI falhando: ${v.title}`;
+      case 'cardStopped':
+        return `Card de ${v.name} parou antes de terminar: ${v.title}`;
+      case 'cardReview':
+        return `${v.name} terminou e espera revisão ${ago(v.ago)}: ${v.title}`;
+      case 'cardLong':
+        return `${v.name} está no mesmo card ${ago(v.ago)}: ${v.title}`;
+      case 'idleWithCards':
+        return `${v.name} está livre com ${v.n} card(s) na coluna`;
+      case 'awayWithCards':
+        return `${v.name} está fora com ${v.n} card(s) na coluna`;
+      case 'mine':
+        return `${v.n} card(s) atribuídos a você no quadro`;
+      case 'oldTodo':
+        return `${v.n} card(s) em "A fazer" há mais de ${v.days} dias, sem dono`;
+      default:
+        return a.key;
+    }
+  }
+
+  function riskText(r) {
+    const v = r.vars || {};
+    const win = { fiveHour: 'janela de 5 h', sevenDay: 'janela de 7 dias' };
+    switch (r.key) {
+      case 'usage':
+        return { title: `Conta ${v.account}: ${v.percent}% da ${win[v.window] || v.window} usados`, why: v.resetsAt ? `Reinicia ${new Date(v.resetsAt).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}. Se acabar, os agentes dessa conta param.` : 'Se acabar, os agentes dessa conta param.', fix: 'Priorize os cards mais importantes, passe tarefas simples para modelos menores ou distribua entre contas.' };
+      case 'backlog':
+        return { title: `A fila está crescendo: ${v.created} cards criados e ${v.done} concluídos em 7 dias`, why: 'Entra mais trabalho do que sai. Os cards antigos ficam esquecidos.', fix: 'Peça à coordenação para segurar cards novos até a fila baixar, ou junte cards parecidos.' };
+      case 'throughputDrop':
+        return { title: `Entregas caíram: ${v.now} no período contra ${v.prev} no anterior`, why: 'Pode ser limite da conta, agentes parados esperando você ou cards maiores.', fix: 'Confira "Atenção agora" e quem está fora com cards na coluna.' };
+      case 'leadRise':
+        return { title: `Os cards estão levando mais tempo: ${dur(v.now)} contra ${dur(v.prev)}`, why: 'Tempo do card ser criado até ser concluído (mediana).', fix: 'Cards grandes demais ou esperando revisão. Quebre os grandes e revise em lote.' };
+      case 'bottleneck':
+        return { title: `Gargalo em ${v.name}: ${v.n} cards abertos (${v.share}% do que está com agentes)`, why: 'Uma pessoa segura boa parte do trabalho; o resto do time espera.', fix: `Reatribua parte dos cards de ${v.name} na aba Quadro.` };
+      case 'busFactor':
+        return { title: `${v.name} fez ${v.share}% das entregas do período`, why: 'Muita dependência de um agente só. Se ele parar (limite, erro), tudo para.', fix: 'Distribua tipos de tarefa para outros agentes com a mesma habilidade.' };
+      case 'coordinator':
+        return { title: `${v.share}% dos cards dos últimos 30 dias vieram de ${v.name}`, why: 'A coordenação é um ponto único: se ela travar ou errar o escopo, o time inteiro sente.', fix: 'Deixe que agentes criem cards de acompanhamento direto, ou tenha uma segunda pessoa revisando prioridades.' };
+      case 'staleTodo':
+        return { title: `${v.n} card(s) parados em "A fazer" há mais de ${v.days} dias`, why: 'Card velho perde contexto e muitas vezes já nem vale mais.', fix: 'Revise e apague o que não serve, atribua o resto.' };
+      case 'stoppedRuns':
+        return { title: `${v.n} cards pararam antes de terminar`, why: 'A sessão do agente acabou no meio (limite, erro ou encerramento).', fix: 'Entregue de novo na aba Quadro ou na lista de atenção.' };
+      default:
+        return { title: r.key, why: '', fix: '' };
+    }
+  }
+
+  function insightText(i) {
+    const v = i.vars || {};
+    switch (i.key) {
+      case 'idleTeam':
+        return { title: `${v.n} agente(s) sem entregas há ${v.days} dias: ${v.names}`, fix: 'Dê uma função clara a eles ou tire-os do escritório. Menos gente parada deixa a coordenação mais simples.' };
+      case 'tokenHeavy':
+        return { title: `${v.name} gasta ${tok(v.tokens)} tokens por card, ${v.factor}x a mediana do time`, fix: 'Revise as instruções (contexto demais?), use um modelo menor para tarefas simples ou quebre os cards.' };
+      case 'slowLead':
+        return { title: `Cards de ${v.name} levam ${dur(v.lead)} (time: ${dur(v.team)})`, fix: 'Veja se os cards dele são maiores ou se esperam revisão/outra pessoa. Quebre em partes menores.' };
+      case 'imbalance':
+        return { title: `${v.name} concluiu ${v.n} cards; a mediana do time é ${v.median}`, fix: 'Carga desigual. Passe parte do tipo de tarefa dele para quem tem menos.' };
+      case 'rework':
+        return { title: `${v.share}% dos cards concluídos em 30 dias (${v.n}) parecem retrabalho ("correção", "refazer", "fix"...)`, fix: 'Coloque critérios de aceite e escopo no card antes de começar. Uma revisão curta antes de entregar evita a volta.' };
+      case 'reviewPile':
+        return { title: `${v.n} cards terminados esperando sua revisão`, fix: 'Reserve um horário fixo para revisar em lote, ou delegue a revisão a um agente revisor.' };
+      case 'approvals':
+        return { title: `${v.n} agentes parados esperando aprovação ao mesmo tempo`, fix: 'Libere comandos seguros e frequentes nas permissões do agente para ele não precisar pedir sempre.' };
+      case 'peak':
+        return { title: `${v.share}% das entregas saem entre ${v.from}h e ${v.to}h`, fix: 'Concentre suas revisões e aprovações nesse horário.' };
+      case 'tinyCards':
+        return { title: `${v.share}% dos cards ficam prontos em menos de 10 min`, fix: 'Muitos cards pequenos aumentam o trabalho de coordenação. Agrupe tarefas pequenas parecidas.' };
+      case 'allGood':
+        return { title: 'Nenhum padrão preocupante nos dados do período.', fix: 'Continue acompanhando: as sugestões aparecem quando os números mudam.' };
+      default:
+        return { title: i.key, fix: '' };
+    }
+  }
+
+  function gapText(g) {
+    const v = g.vars || {};
+    switch (g.key) {
+      case 'noRole':
+        return { title: `${v.n} de ${v.total} agentes sem cargo definido: ${v.names}`, fix: 'Defina o cargo no Mini Office (editar agente). Ajuda você e a coordenação a saber quem faz o quê.' };
+      case 'noClock':
+        return { title: `Horas trabalhadas não registradas para ${v.n} de ${v.total} agentes que entregaram nesta semana: ${v.names}`, fix: 'O relógio de ponto do Mini Office só conta com a janela aberta. As horas desses agentes ficam subestimadas.' };
+      case 'noAuthor':
+        return { title: `${v.n} cards concluídos em 30 dias sem saber quem concluiu`, fix: 'Cards movidos à mão para Concluído não contam para ninguém. Peça aos agentes para concluir pelo próprio fluxo.' };
+      case 'noDetails':
+        return { title: `${v.n} cards com agentes sem detalhes`, fix: 'Card só com título vira adivinhação. Escreva o objetivo e o que é "pronto".' };
+      case 'offline':
+        return { title: 'Sem conexão ao vivo com o Mini Office', fix: 'Sem ela não há status ao vivo, tokens nem controles. Abra o Mini Office e ligue Ajustes → Celular.' };
+      case 'noGoals':
+        return { title: 'Nenhuma meta definida', fix: 'Defina metas na aba "Metas e alertas" para o painel avisar quando algo sair do esperado.' };
+      default:
+        return { title: g.key, fix: '' };
+    }
+  }
+
+  const GOALS = {
+    minDonePerDay: { label: 'Cards concluídos por dia (média de 7 dias), no mínimo', unit: 'cards', fmt: 'n', step: '0.5' },
+    maxTodo: { label: 'Cards em "A fazer", no máximo', unit: 'cards', fmt: 'n', step: '1' },
+    maxLeadHours: { label: 'Tempo de um card até concluir (mediana de 7 dias), no máximo', unit: 'horas', fmt: 'ms', step: '0.5' },
+    maxWaitMin: { label: 'Tempo de um agente esperando você, no máximo', unit: 'min', fmt: 'ms', step: '1' },
+    maxTokensDay: { label: 'Tokens do time no dia, no máximo', unit: 'tokens', fmt: 'tokens', step: '100000' },
+    maxUsage: { label: 'Uso da conta (janela de 5 h ou 7 dias), no máximo', unit: '%', fmt: 'pct', step: '5' },
+    maxIdleWithCards: { label: 'Agentes livres ou fora com cards na coluna, no máximo', unit: 'agentes', fmt: 'n', step: '1' },
+  };
+  function fmtGoal(g, v) {
+    if (g.fmt === 'ms') return dur(v);
+    if (g.fmt === 'tokens') return tok(v);
+    if (g.fmt === 'pct') return `${v}%`;
+    return num(v, 1);
+  }
+
+  // ---------- Render ----------
+  function render() {
+    compute();
+    paintTop();
+    const view = $('#view');
+    const scroll = view.scrollTop;
+    const focused = document.activeElement;
+    if (focused && view.contains(focused) && focused.matches('input, textarea, select')) {
+      paintLiveBits();
+      return; // não apaga o que você está digitando
+    }
+    view.replaceChildren();
+    if (!files) return view.append(h('p', { class: 'empty' }, 'Lendo os dados do Mini Office…'));
+    if (!files.exists) return view.append(noData());
+    if (!officeCwd) return view.append(h('p', { class: 'empty' }, window.CENTRAL_PHONE ? 'Conectando ao seu PC… (a Central precisa estar aberta lá)' : 'Nenhum escritório no Mini Office ainda.'));
+    ({ overview, agents: agentsView, board, improve, goals: goalsView })[tab]?.(view);
+    view.scrollTop = scroll;
+    if (drawerId) paintDrawer();
+  }
+
+  function paintLiveBits() {
+    paintBadge();
+  }
+
+  function noData() {
+    return h(
+      'div',
+      { class: 'empty' },
+      h('p', {}, `Não achei os dados do Mini Office em ${files.dir}.`),
+      h('p', { class: 'hint' }, 'Abra o Mini Office pelo menos uma vez, ou escolha a pasta "data" dele em Metas e alertas → Pasta de dados.'),
+    );
+  }
+
+  function paintTop() {
+    const sel = $('#office');
+    const list = offices();
+    sel.replaceChildren(...list.map((o) => h('option', { value: o.cwd, selected: o.cwd === officeCwd }, o.name)));
+    sel.hidden = list.length < 2;
+    for (const b of document.querySelectorAll('.period button')) b.setAttribute('aria-pressed', String(Number(b.dataset.days) === days));
+    for (const b of document.querySelectorAll('#tabs button')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+    const office = list.find((o) => o.cwd === officeCwd);
+    $('#sub').textContent = office ? `${office.name} · ${officeAgents().length} agentes · dados de ${new Date(files.readAt).toLocaleTimeString('pt-BR', { timeStyle: 'short' })}` : '';
+    const s = Link.status();
+    const pill = $('#link');
+    const texts = window.CENTRAL_PHONE ? {
+      on: ['on', '● Ao vivo pelo seu PC'],
+      connecting: ['wait', '● Conectando ao seu PC…'],
+      denied: ['off', '● Código trocado: escaneie o QR de novo'],
+      off: ['off', '● Só leitura: a Central do PC está sem conexão ao vivo'],
+    } : {
+      on: ['on', '● Ao vivo: controles ligados'],
+      connecting: ['wait', '● Conectando ao Mini Office…'],
+      denied: ['off', '● Código do celular trocado: reabra a Central'],
+      off: ['off', files?.remoteEnabled === false ? '● Só leitura: ligue Ajustes → Celular no Mini Office' : '● Só leitura'],
+    };
+    const [cls, text] = texts[s] || texts.off;
+    pill.className = `link-pill ${cls}`;
+    pill.textContent = text;
+    paintBadge();
+  }
+
+  function section(title, extra, cls = '') {
+    return h('section', { class: `card ${cls}` }, h('div', { class: 'card-head' }, h('h2', {}, title), extra || null));
+  }
+
+  function tile(label, value, sub, tone = '', onclick) {
+    return h(onclick ? 'button' : 'div', { class: `tile ${tone}`, type: onclick ? 'button' : null, onclick }, h('span', { class: 'tile-label' }, label), h('span', { class: 'tile-value' }, value), sub ? h('span', { class: 'tile-sub' }, sub) : null);
+  }
+
+  function delta(now, prev, lowerIsBetter = false) {
+    if (prev === null || prev === undefined || now === null || now === undefined || !prev) return '';
+    const p = Math.round(((now - prev) / prev) * 100);
+    if (!p) return 'igual ao período anterior';
+    const good = lowerIsBetter ? p < 0 : p > 0;
+    return h('span', { class: good ? 'up' : 'down' }, `${p > 0 ? '▲' : '▼'} ${Math.abs(p)}% vs período anterior`);
+  }
+
+  const periodName = () => (days === 1 ? 'hoje' : `${days} dias`);
+
+  function overview(view) {
+    const k = result.kpis;
+    const tiles = h(
+      'div',
+      { class: 'tiles' },
+      tile('Esperando você', String(k.waiting), k.waiting ? 'aprovações e perguntas' : 'ninguém parado por você', k.waiting ? 'warn' : 'ok', () => switchTab('agents')),
+      tile('Agentes trabalhando', `${k.working}/${k.team}`, `${k.running} no escritório`, '', () => switchTab('agents')),
+      tile(`Concluídos (${periodName()})`, num(k.done), delta(k.done, k.donePrev)),
+      tile('Por dia', num(k.perDay, 1), `${k.created} cards criados no período`),
+      tile('Tempo até concluir', dur(k.leadMs), delta(k.leadMs, k.leadPrevMs, true) || 'mediana, da criação à conclusão'),
+      tile('Abertos', num(k.open), `${k.todo} em A fazer · ${k.inAgents} com agentes${k.mine ? ` · ${k.mine} com você` : ''}`, '', () => switchTab('board')),
+      tile('Horas trabalhadas', dur(k.workedMs), `no período · relógio do Mini Office`),
+      tile('Tokens hoje', Link.status() === 'on' ? tok(k.tokensToday) : '—', k.tokensPerCard ? `${tok(k.tokensPerCard)} por card (7 dias)` : 'precisa da conexão ao vivo'),
+    );
+    view.append(tiles);
+
+    const grid = h('div', { class: 'grid' });
+    const left = h('div', { class: 'col' });
+    const right = h('div', { class: 'col' });
+    left.append(attentionBox(), chartBox());
+    right.append(goalsSummary(), risksBox(4), teamMini());
+    grid.append(left, right);
+    view.append(grid);
+  }
+
+  function attentionBox() {
+    const box = section('⚡ Atenção agora', h('span', { class: 'count' }, String(result.attention.length)));
+    if (!result.attention.length) {
+      box.append(h('p', { class: 'hint' }, 'Nada pedindo você agora. 🎉'));
+      return box;
+    }
+    const ul = h('ul', { class: 'alerts' });
+    for (const a of result.attention.slice(0, 14)) ul.append(attentionRow(a));
+    if (result.attention.length > 14) ul.append(h('li', { class: 'hint' }, `e mais ${result.attention.length - 14}`));
+    box.append(ul);
+    return box;
+  }
+
+  function attentionRow(a) {
+    const actions = h('span', { class: 'row-actions' });
+    const on = Link.status() === 'on';
+    if (a.action === 'approve' || a.action === 'open') actions.append(btn(a.action === 'approve' ? 'Ver e responder' : 'Abrir', () => openDrawer(a.agentId), 'small primary'));
+    if (a.action === 'start' && a.cardId) actions.append(btn('Entregar card', () => startCard(a.cardId), 'small primary', 'Manda o card para o agente começar (liga o agente se estiver fora)'));
+    if (a.action === 'board') actions.append(btn('Ver quadro', () => switchTab('board'), 'small'));
+    if (a.action === 'link' && a.url) actions.append(btn('Abrir PR', () => window.central.openExternal(a.url), 'small'));
+    if (!on) for (const b of actions.querySelectorAll('button.primary')) (b.disabled = true), (b.title = errText('offline'));
+    return h('li', { class: `lvl-${a.level}` }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'sr' }, a.level === 'high' ? 'Urgente: ' : a.level === 'medium' ? 'Importante: ' : 'Aviso: '), h('span', { class: 'alert-text', title: attentionText(a) }, attentionText(a)), actions);
+  }
+
+  // Concluídos por dia (barras) e criados por dia (linha), mesma escala: cards.
+  function chartBox() {
+    const box = section('📈 Últimos 14 dias');
+    const s = result.series;
+    const W = 640;
+    const H = 180;
+    const pad = { l: 28, r: 8, t: 12, b: 24 };
+    const max = Math.max(4, ...s.map((d) => Math.max(d.done, d.created)));
+    const nice = Math.ceil(max / 4) * 4;
+    const x = (i) => pad.l + ((W - pad.l - pad.r) / s.length) * (i + 0.5);
+    const y = (v) => H - pad.b - ((H - pad.t - pad.b) * v) / nice;
+    const bw = Math.min(26, ((W - pad.l - pad.r) / s.length) * 0.6);
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('class', 'chart');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', `Concluídos por dia nos últimos 14 dias: ${s.map((d) => d.done).join(', ')}`);
+    const add = (tag, attrs) => {
+      const el = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      svg.append(el);
+      return el;
+    };
+    for (let i = 0; i <= 4; i++) {
+      const v = (nice / 4) * i;
+      add('line', { x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v), class: 'grid' });
+      add('text', { x: pad.l - 6, y: y(v) + 3, class: 'axis', 'text-anchor': 'end' }).textContent = String(v);
+    }
+    s.forEach((d, i) => {
+      const bh = Math.max(0, y(0) - y(d.done));
+      if (d.done) {
+        const r = Math.min(4, bh / 2, bw / 2);
+        const x0 = x(i) - bw / 2;
+        const y0 = y(d.done);
+        add('path', { class: 'bar', d: `M${x0},${y(0)} V${y0 + r} Q${x0},${y0} ${x0 + r},${y0} H${x0 + bw - r} Q${x0 + bw},${y0} ${x0 + bw},${y0 + r} V${y(0)} Z` });
+      }
+      const label = new Date(`${d.day}T12:00:00`);
+      if (i % 2 === s.length % 2 || i === s.length - 1) add('text', { x: x(i), y: H - 8, class: 'axis', 'text-anchor': 'middle' }).textContent = label.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+    });
+    add('polyline', { class: 'line', points: s.map((d, i) => `${x(i)},${y(d.created)}`).join(' ') });
+    s.forEach((d, i) => add('circle', { class: 'pt', cx: x(i), cy: y(d.created), r: 3 }));
+    // Alvos de hover maiores que as marcas.
+    const tip = h('div', { class: 'tip hidden' });
+    s.forEach((d, i) => {
+      const hit = add('rect', { class: 'hit', x: x(i) - (W - pad.l - pad.r) / s.length / 2, y: pad.t, width: (W - pad.l - pad.r) / s.length, height: H - pad.t - pad.b });
+      hit.addEventListener('mouseenter', () => {
+        const day = new Date(`${d.day}T12:00:00`).toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit' });
+        tip.replaceChildren(h('b', {}, day), h('div', {}, h('i', { class: 'sw done' }), ` ${d.done} concluídos`), h('div', {}, h('i', { class: 'sw created' }), ` ${d.created} criados`), h('div', { class: 'hint' }, `⏱ ${dur(d.workedMs)} trabalhadas`));
+        tip.classList.remove('hidden');
+        tip.style.left = `${(x(i) / W) * 100}%`;
+      });
+      hit.addEventListener('mouseleave', () => tip.classList.add('hidden'));
+    });
+    const legend = h('div', { class: 'legend' }, h('span', {}, h('i', { class: 'sw done' }), ' Concluídos'), h('span', {}, h('i', { class: 'sw created line' }), ' Criados'));
+    const wrap = h('div', { class: 'chart-wrap' }, svg, tip);
+    const table = h(
+      'details',
+      { class: 'table-view' },
+      h('summary', {}, 'Ver em tabela'),
+      h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Dia'), h('th', {}, 'Concluídos'), h('th', {}, 'Criados'), h('th', {}, 'Horas'))), h('tbody', {}, ...s.map((d) => h('tr', {}, h('td', {}, d.day), h('td', {}, d.done), h('td', {}, d.created), h('td', {}, dur(d.workedMs)))))),
+    );
+    box.append(legend, wrap, table);
+    return box;
+  }
+
+  function goalsSummary() {
+    const box = section('🎯 Metas', btn('Editar', () => switchTab('goals'), 'link'));
+    if (!result.goals.length) {
+      box.append(h('p', { class: 'hint' }, 'Nenhuma meta definida. '), btn('Definir metas', () => switchTab('goals'), 'small primary'));
+      return box;
+    }
+    box.append(goalList(result.goals));
+    return box;
+  }
+
+  function goalList(list) {
+    const ul = h('ul', { class: 'goals' });
+    for (const g of list) {
+      ul.append(h('li', { class: g.ok ? 'ok' : 'bad' }, h('span', { class: 'goal-mark' }, g.ok ? '✓' : '!'), h('span', { class: 'goal-name' }, GOALS[g.key].label), h('span', { class: 'goal-val' }, `${fmtGoal(g, g.value)} / ${fmtGoal(g, g.target)}`)));
+    }
+    return ul;
+  }
+
+  function risksBox(limit) {
+    const box = section('🛡 Riscos', limit ? btn('Ver tudo', () => switchTab('improve'), 'link') : null);
+    const list = limit ? result.risks.slice(0, limit) : result.risks;
+    if (!list.length) box.append(h('p', { class: 'hint' }, 'Nenhum risco nos dados agora.'));
+    for (const r of list) {
+      const t = riskText(r);
+      box.append(h('div', { class: `item lvl-${r.level}` }, h('div', { class: 'item-title' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), t.title), limit ? null : h('p', { class: 'item-why' }, t.why), h('p', { class: 'item-fix' }, '→ ', t.fix), limit ? null : toCardButton(t.title, `${t.why}\n\nSugestão: ${t.fix}`)));
+    }
+    return box;
+  }
+
+  function teamMini() {
+    const box = section('👥 Equipe agora', btn('Ver agentes', () => switchTab('agents'), 'link'));
+    const groups = { calling: [], working: [], idle: [], away: [], unknown: [] };
+    for (const a of result.team) groups[a.status].push(a);
+    for (const key of ['calling', 'working', 'idle', 'away', 'unknown']) {
+      if (!groups[key].length) continue;
+      box.append(h('div', { class: 'team-line' }, h('span', { class: `status s-${key}` }, `${STATUS[key]} · ${groups[key].length}`), h('span', { class: 'names' }, ...groups[key].map((a) => btn(a.name, () => openDrawer(a.id), 'chip')))));
+    }
+    const reserve = Object.entries(config.fallbackState || {});
+    if (reserve.length) {
+      const names = new Map(result.team.map((a) => [a.id, a.name]));
+      box.append(h('div', { class: 'team-line' }, h('span', { class: 'status s-calling' }, `🔁 na reserva · ${reserve.length}`), h('span', { class: 'names' }, ...reserve.map(([id, s]) => h('span', { class: 'chip' }, `${names.get(id) || id} → ${NAMES[s.on] || s.on}`)))));
+    }
+    return box;
+  }
+
+  // ---------- Agentes ----------
+  function agentsView(view) {
+    const on = Link.status() === 'on';
+    const head = section(`👥 Agentes · ${periodName()}`, h('span', { class: 'hint' }, on ? 'Clique num agente para ver a tela, responder e mandar recado.' : 'Conecte ao Mini Office para os controles.'));
+    const cols = [
+      ['name', 'Agente'],
+      ['status', 'Status'],
+      ['open', 'Na coluna'],
+      ['done', 'Concluídos'],
+      ['share', '% do time'],
+      ['leadMs', 'Tempo/card'],
+      ['workedMs', 'Horas'],
+      ['tokensToday', 'Tokens hoje'],
+      ['tokensPerCard', 'Tokens/card'],
+      ['lastDoneMs', 'Última entrega'],
+      ['', 'Ações'],
+    ];
+    const order = { calling: 0, working: 1, idle: 2, away: 3, unknown: 4 };
+    const rows = result.rows.slice().sort((a, b) => {
+      const k = agentSort.key;
+      let va = k === 'status' ? order[a.status] : a[k];
+      let vb = k === 'status' ? order[b.status] : b[k];
+      if (k === 'name') return agentSort.dir * String(va).localeCompare(String(vb), 'pt-BR');
+      va = va ?? (k === 'lastDoneMs' ? Infinity : -Infinity);
+      vb = vb ?? (k === 'lastDoneMs' ? Infinity : -Infinity);
+      return agentSort.dir * (va - vb) || a.name.localeCompare(b.name, 'pt-BR');
+    });
+    const table = h('table', { class: 'agents' });
+    table.append(
+      h(
+        'thead',
+        {},
+        h(
+          'tr',
+          {},
+          ...cols.map(([key, label]) =>
+            h(
+              'th',
+              { 'aria-sort': agentSort.key === key ? (agentSort.dir > 0 ? 'ascending' : 'descending') : null },
+              key
+                ? btn(`${label}${agentSort.key === key ? (agentSort.dir > 0 ? ' ↑' : ' ↓') : ''}`, () => {
+                    agentSort = { key, dir: agentSort.key === key ? -agentSort.dir : key === 'name' || key === 'status' || key === 'lastDoneMs' ? 1 : -1 };
+                    render();
+                  }, 'th-btn')
+                : label,
+            ),
+          ),
+        ),
+      ),
+    );
+    const tbody = h('tbody');
+    for (const r of rows) {
+      const actions = h('div', { class: 'row-actions' });
+      if (r.status === 'calling') actions.append(btn('✋ Responder', () => openDrawer(r.id), 'small primary'));
+      if (!r.running) actions.append(btn('▶ Ligar', () => act(`/api/agents/${r.id}/start`, {}, `${r.name} está entrando.`), 'small', 'Começa uma conversa nova'));
+      if (r.nextCard && !r.runningCard) actions.append(btn('⏭ Próximo card', () => startCard(r.nextCard.id), 'small', r.nextCard.title));
+      actions.append(btn('✉', () => openDrawer(r.id, true), 'small', 'Mandar recado'));
+      if (r.running) actions.append(btn('⏹', () => stopAgent(r), 'small', 'Encerrar o turno (fecha a sessão; o agente continua na lista)'));
+      if (!on) for (const b of actions.querySelectorAll('button')) (b.disabled = true), (b.title = errText('offline'));
+      const tr = h(
+        'tr',
+        { class: `s-${r.status}`, ondblclick: () => openDrawer(r.id) },
+        h('td', {}, btn(r.name, () => openDrawer(r.id), 'agent-name'), h('div', { class: 'role' }, r.profession || 'sem cargo'), r.doing ? h('div', { class: 'doing', title: r.doing }, r.doing) : null),
+        h('td', {}, h('span', { class: `status s-${r.status}` }, STATUS[r.status]), r.status === 'calling' && waitingSince.get(r.id) ? h('div', { class: 'role' }, ago(Date.now() - waitingSince.get(r.id))) : null),
+        h('td', { class: 'n' }, num(r.open)),
+        h('td', { class: 'n' }, num(r.done), r.donePrev ? h('div', { class: 'role' }, `antes: ${r.donePrev}`) : null),
+        h('td', { class: 'n' }, shareBar(r.share)),
+        h('td', { class: 'n' }, dur(r.leadMs)),
+        h('td', { class: 'n' }, dur(r.workedMs)),
+        h('td', { class: 'n' }, on ? tok(r.tokensToday) : '—'),
+        h('td', { class: 'n' }, r.tokensPerCard ? tok(r.tokensPerCard) : '—'),
+        h('td', { class: 'n' }, r.lastDoneMs === null ? 'nunca' : ago(r.lastDoneMs)),
+        h('td', {}, actions),
+      );
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    head.append(h('div', { class: 'table-scroll' }, table));
+    head.append(h('p', { class: 'hint' }, 'Tempo/card: mediana da criação à conclusão. Horas: relógio de ponto do Mini Office (só conta com a janela dele aberta). Tokens: entrada nova + saída + escrita de cache, como o Mini Office conta.'));
+    view.append(head);
+  }
+
+  function shareBar(share) {
+    const p = Math.round((share || 0) * 100);
+    return h('span', { class: 'share' }, h('span', { class: 'share-bar' }, h('i', { style: `width:${p}%` })), `${p}%`);
+  }
+
+  async function stopAgent(r) {
+    if (!confirm(`Encerrar o turno de ${r.name}? A sessão fecha; o agente continua na lista e pode voltar depois.`)) return;
+    await act(`/api/agents/${r.id}/stop`, {}, `${r.name} saiu.`);
+  }
+
+  async function startCard(cardId) {
+    await act('/api/boards/start', { cwd: officeCwd, id: cardId }, 'Card entregue.');
+  }
+
+  // ---------- Gaveta do agente ----------
+  let drawerData = null;
+  let drawerFocusSay = false;
+  async function openDrawer(id, focusSay = false) {
+    drawerId = id;
+    drawerData = null;
+    drawerFocusSay = focusSay;
+    paintDrawer();
+    if (Link.status() !== 'on') return;
+    const r = await Link.api(`/api/agents/${id}`);
+    if (drawerId !== id) return;
+    drawerData = r.error ? { error: r.error } : r;
+    paintDrawer();
+  }
+  function closeDrawer() {
+    drawerId = null;
+    $('#drawer').classList.add('hidden');
+  }
+
+  function paintDrawer() {
+    const el = $('#drawer');
+    const row = result?.rows.find((r) => r.id === drawerId);
+    if (!row) return closeDrawer();
+    if (el.contains(document.activeElement) && document.activeElement.matches('textarea, input')) return;
+    el.classList.remove('hidden');
+    const on = Link.status() === 'on';
+    const d = drawerData;
+    const kids = [
+      h('div', { class: 'drawer-head' }, h('div', {}, h('h2', {}, row.name), h('div', { class: 'role' }, `${row.profession || 'sem cargo'} · ${row.provider || ''} ${row.model || ''}`)), h('span', { class: `status s-${row.status}` }, STATUS[row.status]), btn('×', closeDrawer, 'close', 'Fechar')),
+    ];
+    if (!on) kids.push(h('p', { class: 'hint' }, errText('offline')));
+    else if (!d) kids.push(h('p', { class: 'hint' }, 'Carregando…'));
+    else if (d.error) kids.push(h('p', { class: 'hint' }, errText(d.error)));
+    else {
+      if (d.menu?.options?.length) {
+        const menu = h('div', { class: 'menu-box' }, h('div', { class: 'menu-q' }, `✋ ${d.menu.question || 'Pergunta na tela'}`));
+        if (d.tool) menu.append(h('code', { class: 'tool' }, [d.tool.tool, d.tool.detail].filter(Boolean).join(': ').slice(0, 600)));
+        const opts = h('div', { class: 'menu-opts' });
+        for (const o of d.menu.options) {
+          opts.append(
+            btn(`${o.n}. ${o.text}`, async (ev) => {
+              ev.target.disabled = true;
+              const r = await act(`/api/agents/${row.id}/choose`, { option: o.n }, 'Resposta enviada.');
+              if (r) setTimeout(() => openDrawer(row.id), 800);
+              else ev.target.disabled = false;
+            }, o.n === d.menu.selected ? 'primary' : ''),
+          );
+        }
+        menu.append(opts);
+        kids.push(menu);
+      }
+      const say = h('form', { class: 'say' });
+      const ta = h('textarea', { rows: 3, placeholder: `Recado para ${row.name} (chega como um pedido seu)` });
+      say.append(ta, h('div', { class: 'say-row' }, h('span', { class: 'hint' }, row.running ? '' : 'Ele está fora: o recado liga o agente.'), h('button', { type: 'submit', class: 'primary' }, 'Enviar')));
+      say.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const text = ta.value.trim();
+        if (!text) return;
+        const r = await act(`/api/agents/${row.id}/message`, { text }, 'Recado enviado.');
+        if (r) {
+          ta.value = '';
+          ta.blur();
+        }
+      });
+      kids.push(say);
+      const controls = h('div', { class: 'row-actions' });
+      if (!row.running) controls.append(btn('▶ Ligar (conversa nova)', () => act(`/api/agents/${row.id}/start`, {}, 'Entrando.'), 'small'));
+      if (!row.running && d.canResume) controls.append(btn('↺ Continuar a última sessão', () => act(`/api/agents/${row.id}/start`, { resume: true }, 'Voltando à última sessão.'), 'small'));
+      if (row.running) controls.append(btn('⏹ Encerrar turno', () => stopAgent(row), 'small'));
+      controls.append(btn('↻ Atualizar', () => openDrawer(row.id), 'small'));
+      kids.push(controls);
+      const theirs = officeCards().filter((c) => c.column === row.id);
+      if (theirs.length) kids.push(h('h3', {}, `Cards na coluna (${theirs.length})`), h('ul', { class: 'mini-cards' }, ...theirs.map((c) => h('li', {}, h('span', { class: 'card-title', title: c.title }, c.title), c.run ? h('span', { class: `run r-${c.run.state}` }, RUN[c.run.state] || c.run.state) : btn('Entregar', () => startCard(c.id), 'small')))));
+      if (d.screen) kids.push(h('h3', {}, 'Tela agora'), h('pre', { class: 'screen' }, String(d.screen).split('\n').slice(-30).join('\n')));
+      const last = [...(d.chat || [])].reverse().find((m) => m.role === 'assistant');
+      if (last) kids.push(h('h3', {}, 'Última resposta'), h('p', { class: 'reply' }, String(last.text).slice(0, 1200)));
+      if (d.tasks?.length) kids.push(h('h3', {}, 'Pedidos recentes'), h('ul', { class: 'mini-cards' }, ...d.tasks.map((t) => h('li', {}, h('span', { class: 'card-title', title: t.text }, t.text)))));
+      if (d.usage) kids.push(h('p', { class: 'hint' }, `Tokens: hoje ${tok(d.usage.today?.tokens)} · 7 dias ${tok(d.usage.week?.tokens)} · total ${tok(d.usage.all?.tokens)}`));
+    }
+    el.replaceChildren(...kids);
+    if (drawerFocusSay) {
+      drawerFocusSay = false;
+      el.querySelector('textarea')?.focus();
+    }
+  }
+
+  // ---------- Quadro ----------
+  const RUN = { queued: '⏳ na fila', running: '⚙️ trabalhando', waiting: '✋ esperando você', review: '✅ terminou, revise', stopped: '⏹ parou' };
+
+  function board(view) {
+    const on = Link.status() === 'on';
+    const cards = officeCards();
+    const agents = officeAgents();
+    const names = new Map(agents.map((a) => [a.id, a.name]));
+    const open = cards.filter((c) => c.column !== 'done');
+    const bar = section('📋 Quadro', on ? btn('⏭ Entregar o próximo card a todos que estão livres ou fora', bulkStart, 'small primary') : h('span', { class: 'hint' }, 'Conecte ao Mini Office para mexer no quadro.'));
+    bar.append(newCardForm(agents, on));
+    view.append(bar);
+
+    const columns = [{ id: 'todo', name: 'A fazer' }, { id: 'me', name: files.me.name || 'Você' }, ...agents.map((a) => ({ id: a.id, name: a.name }))];
+    const known = new Set(columns.map((c) => c.id));
+    const grid = h('div', { class: 'board' });
+    for (const col of columns) {
+      const list = open.filter((c) => (known.has(c.column) ? c.column : 'todo') === col.id).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      if (!list.length && col.id !== 'todo') continue;
+      const box = h('div', { class: 'col-box' }, h('div', { class: 'col-head' }, h('b', {}, col.name), h('span', { class: 'count' }, String(list.length))));
+      for (const c of list) {
+        const age = c.createdAt ? Date.now() - new Date(c.createdAt).getTime() : null;
+        const move = h('select', { class: 'move', 'aria-label': 'Mover para', disabled: !on || null });
+        move.append(h('option', { value: '' }, 'Mover para…'), h('option', { value: 'todo' }, 'A fazer'), h('option', { value: 'me' }, files.me.name || 'Você'), ...agents.map((a) => h('option', { value: a.id }, a.name)), h('option', { value: 'done' }, 'Concluído'));
+        move.addEventListener('change', async () => {
+          if (!move.value) return;
+          const target = move.value;
+          move.blur();
+          await act('/api/boards/move', { cwd: officeCwd, id: c.id, column: target }, `Card movido para ${target === 'todo' ? 'A fazer' : target === 'done' ? 'Concluído' : target === 'me' ? 'você' : names.get(target)}.`);
+        });
+        const canStart = names.has(c.column) && (!c.run || c.run.state === 'stopped' || c.run.state === 'review');
+        box.append(
+          h(
+            'div',
+            { class: `bcard ${age > 3 * DAY ? 'old' : ''}` },
+            h('div', { class: 'bcard-title', title: c.title }, c.title),
+            h('div', { class: 'bcard-meta' }, c.run ? h('span', { class: `run r-${c.run.state}` }, RUN[c.run.state] || c.run.state) : null, age !== null ? h('span', {}, `criado ${ago(age)}`) : null, c.from ? h('span', {}, `de ${c.from}`) : null),
+            h('div', { class: 'bcard-actions' }, canStart ? btn('▶ Entregar', () => startCard(c.id), 'small', 'Manda para o agente começar', !on) : null, move),
+          ),
+        );
+        if (!on) box.lastChild.querySelectorAll('button').forEach((b) => (b.disabled = true));
+      }
+      grid.append(box);
+    }
+    view.append(grid);
+  }
+
+  function newCardForm(agents, on) {
+    const form = h('form', { class: 'new-card' });
+    const title = h('input', { type: 'text', placeholder: 'Novo card: o que precisa ser feito', maxlength: 300, 'aria-label': 'Título do card' });
+    const details = h('textarea', { rows: 2, placeholder: 'Detalhes (opcional): objetivo, o que é "pronto", arquivos…', 'aria-label': 'Detalhes do card' });
+    const column = h('select', { 'aria-label': 'Coluna' }, h('option', { value: 'todo' }, 'A fazer'), h('option', { value: 'me' }, files.me.name || 'Você'), ...agents.map((a) => h('option', { value: a.id }, a.name)));
+    const startBox = h('input', { type: 'checkbox', id: 'nc-start' });
+    form.append(title, details, h('div', { class: 'say-row' }, column, h('label', { for: 'nc-start' }, startBox, ' entregar agora'), h('button', { type: 'submit', class: 'primary', disabled: !on || null }, 'Criar card')));
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!title.value.trim()) return;
+      const r = await act('/api/boards/add', { cwd: officeCwd, title: title.value.trim(), details: details.value, column: column.value, start: startBox.checked && !['todo', 'me'].includes(column.value) }, 'Card criado.');
+      if (r) {
+        title.value = '';
+        details.value = '';
+        document.activeElement?.blur();
+      }
+    });
+    return form;
+  }
+
+  async function bulkStart() {
+    const targets = result.rows.filter((r) => r.nextCard && !r.runningCard && (!r.running || r.status === 'idle'));
+    if (!targets.length) return toast('Ninguém livre com card na coluna.');
+    if (!confirm(`Entregar o próximo card para ${targets.length} agente(s)?\n\n${targets.map((r) => `• ${r.name}: ${r.nextCard.title.slice(0, 80)}`).join('\n')}\n\nQuem está fora vai ser ligado.`)) return;
+    let ok = 0;
+    for (const r of targets) {
+      const res = await Link.api('/api/boards/start', { cwd: officeCwd, id: r.nextCard.id });
+      if (!res.error) ok++;
+    }
+    toast(`${ok} de ${targets.length} cards entregues.`, ok < targets.length);
+    refreshLive();
+  }
+
+  // ---------- Riscos e melhorias ----------
+  function coordinator() {
+    const agents = officeAgents();
+    return agents.find((a) => a.id === config.coordinator) || agents.find((a) => /coorden|coordinat|lead|gerente|manager/i.test(a.profession)) || null;
+  }
+
+  function toCardButton(title, details) {
+    const who = coordinator();
+    const on = Link.status() === 'on';
+    return btn(who ? `+ Card para ${who.name}` : '+ Criar card', async () => {
+      await act('/api/boards/add', { cwd: officeCwd, title: `Melhoria de processo: ${title}`.slice(0, 300), details: `${details}\n\n(Criado pela Central dos Agentes a partir dos números do quadro.)`, column: who ? who.id : 'todo', start: false }, who ? `Card criado na coluna de ${who.name}.` : 'Card criado em A fazer.');
+    }, 'small', who ? `Cria um card na coluna de ${who.name} (não entrega; você decide quando)` : 'Cria um card em A fazer', !on);
+  }
+
+  function improve(view) {
+    const grid = h('div', { class: 'grid even' });
+    const left = h('div', { class: 'col' });
+    const right = h('div', { class: 'col' });
+    left.append(risksBox(0));
+    const ins = section('💡 Sugestões de processo');
+    for (const i of result.insights) {
+      const t = insightText(i);
+      ins.append(h('div', { class: 'item' }, h('div', { class: 'item-title' }, t.title), h('p', { class: 'item-fix' }, '→ ', t.fix), i.key === 'allGood' ? null : toCardButton(t.title, `Sugestão: ${t.fix}`)));
+    }
+    const gaps = section('🧩 Lacunas', h('span', { class: 'hint' }, 'o que falta para o time e para os números serem confiáveis'));
+    if (!result.gaps.length) gaps.append(h('p', { class: 'hint' }, 'Nenhuma lacuna encontrada.'));
+    for (const g of result.gaps) {
+      const t = gapText(g);
+      gaps.append(h('div', { class: 'item' }, h('div', { class: 'item-title' }, t.title), h('p', { class: 'item-fix' }, '→ ', t.fix)));
+    }
+    right.append(ins, gaps);
+    grid.append(left, right);
+    view.append(grid, h('p', { class: 'hint foot' }, 'Riscos e sugestões saem só dos números do Mini Office (quadro, horas, tokens, uso da conta), com regras fixas. São pistas para investigar, não diagnóstico. "+ Card" cria o card sem entregar: você decide quando.'));
+  }
+
+  // ---------- Metas e alertas ----------
+  function goalsView(view) {
+    const box = section('🎯 Metas', h('span', { class: 'hint' }, 'Deixe em branco para não acompanhar.'));
+    const form = h('form', { class: 'goals-form' });
+    const goals = config.goals || {};
+    const now = new Map(result.goals.map((g) => [g.key, g]));
+    for (const [key, g] of Object.entries(GOALS)) {
+      const cur = now.get(key);
+      const input = h('input', { type: 'number', min: '0', step: g.step, name: key, value: goals[key] ?? '', 'aria-label': g.label });
+      form.append(h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, g.label), h('span', { class: 'goal-input' }, input, h('span', { class: 'unit' }, g.unit)), h('span', { class: `goal-now ${cur ? (cur.ok ? 'ok' : 'bad') : ''}` }, cur ? `agora: ${fmtGoal(cur, cur.value)} ${cur.ok ? '✓' : '!'}` : '')));
+    }
+    const notify = h('input', { type: 'checkbox', id: 'g-notify', checked: config.notify !== false || null });
+    const coord = h('select', { id: 'g-coord' }, h('option', { value: '' }, 'Automático (cargo com "coordena…")'), ...officeAgents().map((a) => h('option', { value: a.id, selected: a.id === config.coordinator || null }, a.name)));
+    form.append(
+      h('label', { class: 'check' }, notify, ' Avisar com notificação do sistema quando a janela estiver em segundo plano (pedidos de aprovação, riscos altos e metas fora)'),
+      h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Quem recebe os cards de melhoria'), coord, h('span', {})),
+      h('div', { class: 'say-row' }, h('span', {}), h('button', { type: 'submit', class: 'primary' }, 'Salvar')),
+    );
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const next = {};
+      for (const key of Object.keys(GOALS)) {
+        const v = form.elements[key].value.trim();
+        if (v !== '') next[key] = Number(v);
+      }
+      config = await window.central.setConfig({ goals: next, notify: notify.checked, coordinator: coord.value || null });
+      document.activeElement?.blur();
+      toast('Metas salvas.');
+      render();
+    });
+    box.append(form);
+    if (result.goals.length) box.append(h('h3', {}, 'Situação agora'), goalList(result.goals));
+    const dataBox = section('📁 Pasta de dados do Mini Office');
+    const dir = h('input', { type: 'text', value: config.dataDir || '', placeholder: files.dir, 'aria-label': 'Pasta de dados' });
+    dataBox.append(
+      h('p', { class: 'hint' }, `Lendo de ${files.dir}. A Central só lê esta pasta; nunca escreve nela.`),
+      h('div', { class: 'say-row' }, dir, btn('Usar esta pasta', async () => {
+        config = await window.central.setConfig({ dataDir: dir.value.trim() || null });
+        document.activeElement?.blur();
+        await readFiles();
+      }, 'small')),
+    );
+    if (window.CENTRAL_PHONE) view.append(box, fallbackBox());
+    else view.append(box, fallbackBox(), phoneBox(), dataBox);
+  }
+
+  function fallbackBox() {
+    const cfg = fbCfg();
+    const box = section('🔁 Reserva quando o limite acaba', h('span', { class: `status ${cfg.enabled ? 's-working' : 's-away'}` }, cfg.enabled ? 'ligada' : 'desligada'));
+    box.append(h('p', { class: 'hint' }, 'Quando o limite do Claude acaba, o agente vai para o Codex; se o Codex também acabou, vai para a IA gratuita (OpenCode, modelos grátis) e, por último, para o modelo local. Quando o limite volta, ele volta para a ferramenta de antes. Ninguém é trocado no meio de um trabalho ou de uma pergunta para você. Precisa da conexão ao vivo e da Central aberta.'));
+    const form = h('form', { class: 'goals-form' });
+    const enabled = h('input', { type: 'checkbox', id: 'fb-on', checked: cfg.enabled || null });
+    const chain = h('input', { type: 'checkbox', id: 'fb-chain', checked: cfg.chain || null });
+    const restore = h('input', { type: 'checkbox', id: 'fb-restore', checked: cfg.restore || null });
+    const threshold = h('input', { type: 'number', min: '50', max: '100', step: '1', value: cfg.threshold, 'aria-label': 'Limite' });
+    const command = h('input', { type: 'text', value: config.fallback?.freeCommand || '', placeholder: launcherCommand() || 'lançador da Central', 'aria-label': 'Comando da IA gratuita' });
+    const model = h('textarea', { rows: 5, 'aria-label': 'Modelos grátis, em ordem' });
+    model.value = cfg.freeModels.join('\n');
+    const codexModel = h('input', { type: 'text', value: cfg.codexModel, placeholder: 'vazio = padrão do Mini Office', 'aria-label': 'Modelo do Codex' });
+    const found = h('span', { class: 'goal-now' }, 'conferindo…');
+    window.central.which(config.fallback?.freeCommand || 'opencode').then((p) => {
+      found.textContent = window.CENTRAL_PHONE ? '' : p ? `instalado: ${p}` : 'não encontrei o OpenCode neste PC (npm install -g opencode-ai)';
+      found.className = `goal-now ${p ? 'ok' : 'bad'}`;
+    });
+    form.append(
+      h('label', { class: 'check' }, enabled, ' Ligar a reserva automática'),
+      h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Considerar que acabou a partir de'), h('span', { class: 'goal-input' }, threshold, h('span', { class: 'unit' }, '% da janela')), h('span', {})),
+      h('label', { class: 'check' }, chain, ' Tentar o Codex antes da IA gratuita (agentes do Claude)'),
+      h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Modelo no Codex'), codexModel, h('span', {})),
+      h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Modelos grátis, em ordem (um por linha). Quando um bate limite, vai para o próximo. "ollama/..." roda no seu PC, sem limite.'), model, found),
+      h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Comando (deixe vazio para o lançador da Central, que dá as ferramentas de equipe e o contexto)'), command, h('span', {})),
+      h('label', { class: 'check' }, restore, ' Voltar para a ferramenta de antes quando o limite reiniciar'),
+      h('div', { class: 'say-row' }, h('span', { class: 'hint' }, 'Na reserva o agente mantém a persona, as regras do projeto, as ferramentas de equipe (passar tarefa, quadro, notas) e as últimas mensagens da conversa. O card que estava no meio é retomado sozinho. Na volta, ele recebe um resumo do que fez na reserva.'), h('button', { type: 'submit', class: 'primary' }, 'Salvar')),
+    );
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      config = await window.central.setConfig({ fallback: { enabled: enabled.checked, chain: chain.checked, restore: restore.checked, threshold: Number(threshold.value) || 95, freeCommand: command.value.trim(), freeModels: model.value.split('\n').map((x) => x.trim()).filter(Boolean), codexModel: codexModel.value.trim() } });
+      document.activeElement?.blur();
+      toast('Reserva salva.');
+      render();
+    });
+    box.append(form);
+    const now = Object.entries(config.fallbackState || {});
+    if (now.length) {
+      const names = new Map((files?.agents || []).map((a) => [a.id, a.name]));
+      box.append(h('h3', {}, 'Na reserva agora'), h('ul', { class: 'mini-cards' }, ...now.map(([id, s]) => h('li', {}, h('span', { class: 'card-title' }, `${names.get(id) || id}: ${NAMES[s.on] || s.on} (era ${NAMES[s.original.provider] || s.original.provider})`), btn('Voltar agora', () => restoreNow(id), 'small')))));
+    }
+    const log = config.fallbackLog || [];
+    if (log.length) box.append(h('h3', {}, 'Últimas trocas'), h('ul', { class: 'mini-cards' }, ...log.slice(0, 10).map((l) => h('li', {}, h('span', { class: 'card-title' }, l.error ? `${l.name}: não deu para trocar (${errText(l.error)})` : l.text), h('span', { class: 'hint' }, new Date(l.at).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }))))));
+    return box;
+  }
+
+  async function restoreNow(id) {
+    const s = config.fallbackState?.[id];
+    if (!s) return;
+    const fields = { provider: s.original.provider, model: s.original.model || '', effort: s.original.effort || '', command: s.original.command || '' };
+    const r = await setTool(id, fields);
+    if (r.error) return toast(errText(r.error), true);
+    toast(`Voltou para o ${NAMES[s.original.provider] || s.original.provider}.`);
+    recap({ id, fields }, s).catch(() => {});
+    const state = { ...(config.fallbackState || {}) };
+    delete state[id];
+    config = await window.central.setConfig({ fallbackState: state });
+    render();
+  }
+
+  // ---------- Celular (a Central do PC serve o painel para o celular) ----------
+  const PHONE_URL = 'https://pequenakokoro-glitch.github.io/central-agentes-celular/';
+  let phoneTimer = null;
+  function phoneChanged() {
+    if (window.CENTRAL_PHONE || typeof PhoneHost === 'undefined' || !PhoneHost.clients()) return;
+    clearTimeout(phoneTimer);
+    phoneTimer = setTimeout(() => PhoneHost.broadcast('changed'), 800);
+  }
+  const phoneHandlers = {
+    hello: async () => {
+      const { phone, ...safe } = config; // o par do celular não volta para o celular
+      return { files: files ? { ...files, remote: null } : null, config: safe, live: Link.status() === 'on' };
+    },
+    api: (path, body) => Link.api(path, body),
+    config: async (patch) => {
+      config = await window.central.setConfig(patch);
+      render();
+      phoneChanged();
+      const { phone, ...safe } = config;
+      return safe;
+    },
+  };
+  function startPhone() {
+    if (window.CENTRAL_PHONE || typeof PhoneHost === 'undefined') return;
+    if (config.phone?.enabled && config.phone.pair) PhoneHost.start(config.phone.pair, phoneHandlers);
+    else PhoneHost.stop();
+  }
+  async function setPhone(patch) {
+    config = await window.central.setConfig({ phone: { ...(config.phone || {}), ...patch } });
+    startPhone();
+    render();
+  }
+
+  function phoneBox() {
+    const p = config.phone || {};
+    const box = section('📱 Painel no celular', h('span', { class: `status ${p.enabled ? 's-working' : 's-away'}` }, p.enabled ? (PhoneHost.clients() ? `${PhoneHost.clients()} conectado(s)` : 'ligado') : 'desligado'));
+    box.append(h('p', { class: 'hint' }, 'O celular mostra este mesmo painel, com os mesmos controles, em qualquer rede (Wi-Fi ou 4G). Os dados vão direto deste PC para o celular, cifrados; só entra quem escaneou este QR code. Funciona enquanto a Central estiver aberta aqui.'));
+    if (!p.enabled) {
+      box.append(btn('Ligar e mostrar o QR code', () => setPhone({ enabled: true, pair: p.pair || PhoneHost.newPair() }), 'primary'));
+      return box;
+    }
+    const link = `${PHONE_URL}#h=${encodeURIComponent(p.pair.h)}&k=${encodeURIComponent(p.pair.k)}`;
+    const img = h('img', { class: 'qr', alt: 'QR code para abrir o painel no celular', width: 220, height: 220 });
+    window.central.qr?.(link).then((src) => src && (img.src = src));
+    box.append(
+      h('div', { class: 'phone-row' }, img, h('ol', { class: 'steps' }, h('li', {}, 'Aponte a câmera do celular para o QR code e abra o link.'), h('li', {}, 'Android (Chrome): menu ⋮ → "Instalar app" ou "Adicionar à tela inicial".'), h('li', {}, 'iPhone (Safari): Compartilhar → "Adicionar à Tela de Início".'), h('li', {}, 'Pronto: abre como um app, já conectado.'))),
+      h('div', { class: 'row-actions' }, btn('Copiar link', () => window.central.copy(link).then(() => toast('Link copiado. Não mande em grupo: quem tem o link entra.')), 'small'), btn('Gerar novo código', () => confirm('Gerar um código novo? Quem estiver conectado sai e precisa escanear de novo.') && setPhone({ pair: PhoneHost.newPair() }), 'small'), btn('Desligar', () => setPhone({ enabled: false }), 'small')),
+    );
+    return box;
+  }
+
+  // ---------- Relatório em texto ----------
+  function report() {
+    const k = result.kpis;
+    const office = offices().find((o) => o.cwd === officeCwd)?.name || '';
+    const lines = [
+      `# Central dos Agentes · ${office} · ${new Date().toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}`,
+      `Período: ${periodName()}`,
+      '',
+      `- Concluídos: ${k.done} (antes: ${k.donePrev}) · ${num(k.perDay, 1)}/dia`,
+      `- Tempo até concluir (mediana): ${dur(k.leadMs)}`,
+      `- Abertos: ${k.open} (${k.todo} em A fazer, ${k.inAgents} com agentes)`,
+      `- Esperando você: ${k.waiting} · trabalhando: ${k.working}/${k.team}`,
+      `- Horas: ${dur(k.workedMs)} · tokens hoje: ${tok(k.tokensToday)}`,
+      '',
+      '## Atenção agora',
+      ...(result.attention.length ? result.attention.map((a) => `- ${attentionText(a)}`) : ['- nada']),
+      '',
+      '## Riscos',
+      ...(result.risks.length ? result.risks.map((r) => `- ${riskText(r).title} → ${riskText(r).fix}`) : ['- nenhum']),
+      '',
+      '## Sugestões',
+      ...result.insights.map((i) => `- ${insightText(i).title} → ${insightText(i).fix}`),
+      '',
+      '## Lacunas',
+      ...(result.gaps.length ? result.gaps.map((g) => `- ${gapText(g).title}`) : ['- nenhuma']),
+      '',
+      '## Agentes',
+      ...result.rows.map((r) => `- ${r.name} (${STATUS[r.status]}): ${r.done} concluídos, ${r.open} na coluna, ${dur(r.leadMs)}/card`),
+    ];
+    if (result.goals.length) lines.push('', '## Metas', ...result.goals.map((g) => `- ${g.ok ? '✓' : '✗'} ${GOALS[g.key].label}: ${fmtGoal(g, g.value)} (meta ${fmtGoal(g, g.target)})`));
+    return lines.join('\n');
+  }
+
+  function switchTab(next) {
+    tab = next;
+    $('#view').scrollTop = 0;
+    render();
+  }
+
+  // ---------- Início ----------
+  document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+  document.querySelectorAll('.period button').forEach((b) =>
+    b.addEventListener('click', () => {
+      days = Number(b.dataset.days);
+      window.central.setConfig({ days });
+      render();
+    }),
+  );
+  $('#office').addEventListener('change', (e) => {
+    officeCwd = e.target.value;
+    window.central.setConfig({ office: officeCwd });
+    tokens.at = 0;
+    render();
+    refreshTokens(true);
+  });
+  $('#reload').addEventListener('click', async () => {
+    await readFiles();
+    await refreshLive();
+    refreshTokens(true);
+    toast('Dados atualizados.');
+  });
+  $('#copy').addEventListener('click', async () => {
+    if (!result) return;
+    await window.central.copy(report());
+    toast('Relatório copiado.');
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && drawerId) closeDrawer();
+  });
+
+  // Ferramentas de equipe de quem está na reserva (bin/mcp-equipe.js -> ponte -> aqui).
+  const teamTools = Team.create({ api: (p, b) => Link.api(p, b), files: () => files, getConfig: () => config, setConfig: async (patch) => (config = await window.central.setConfig(patch)) });
+  window.central.onBridge?.((payload) => (Link.status() === 'on' ? teamTools.call(payload) : Promise.resolve({ error: errText('offline') })));
+  window.central.paths?.().then((p) => (paths = p));
+
+  Link.on('status', (s) => {
+    if (s === 'on') {
+      refreshLive();
+      refreshTokens(true);
+    } else render();
+  });
+  // O Mini Office avisa quando algo muda nos agentes ou no quadro.
+  let liveTimer = null;
+  Link.on('event', (event) => {
+    if (event !== 'agents' && event !== 'boards' && event !== 'board') return;
+    clearTimeout(liveTimer);
+    liveTimer = setTimeout(refreshLive, 300);
+  });
+  window.central.onChanged(async () => {
+    if (window.CENTRAL_PHONE) config = (await window.central.config()) || {};
+    await readFiles();
+    if (window.CENTRAL_PHONE) refreshLive();
+    else phoneChanged();
+  });
+  document.addEventListener('visibilitychange', () => !document.hidden && paintBadge());
+  setInterval(refreshLive, 20000);
+  setInterval(() => refreshTokens(), 60000);
+  setInterval(render, 60000);
+
+  (async () => {
+    config = (await window.central.config()) || {};
+    if ([1, 7, 30].includes(config.days)) days = config.days;
+    await readFiles();
+    startPhone();
+  })();
+})();

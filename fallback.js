@@ -1,0 +1,94 @@
+// Reserva quando o limite acaba: Claude -> Codex -> IA gratuita (OpenCode com modelos grátis, como
+// "Outra CLI" do Mini Office) -> modelo local (Ollama). Se um modelo grátis bate limite, passa para o
+// próximo da lista. Quando o limite pago volta, o agente volta para a ferramenta de antes.
+// Aqui só a decisão (sem tela e sem rede), para dar para testar. Quem executa é o app.js,
+// pela porta do celular do Mini Office (perfil do agente).
+'use strict';
+
+const Fallback = (() => {
+  const DEFAULTS = {
+    enabled: false,
+    threshold: 95, // % de uso da janela de 5 h ou de 7 dias que conta como "acabou"
+    chain: true, // tenta o Codex antes da IA gratuita
+    codexModel: '', // vazio = padrão do Mini Office
+    freeCommand: '', // vazio = o lançador da Central (bin/ia-gratuita.js), que o app preenche
+    freeModels: ['opencode/deepseek-v4.1-flash-free', 'opencode/glm-5.3-flash-free', 'opencode/big-pickle', 'opencode/mimo-v2.6-flash-free', 'ollama/qwen2.5-coder:7b'],
+    restore: true, // volta quando o limite reinicia
+  };
+
+  const PAID = ['claude', 'codex'];
+
+  // Uso da conta de um provedor: a maior % entre as contas dele que ainda não reiniciaram.
+  // Sem dado nenhum = desconhecido (null): não troca por causa dele.
+  function usageOf(provider, accounts, now) {
+    let top = null;
+    for (const [key, info] of Object.entries(accounts || {})) {
+      const p = info?.provider || (key.replace(/^\./, '').startsWith('codex') ? 'codex' : 'claude');
+      if (p !== provider) continue;
+      for (const w of Object.values(info?.windows || {})) {
+        if (!w || !Number.isFinite(w.percent)) continue;
+        if (w.resetsAt && w.resetsAt <= now) continue;
+        top = Math.max(top ?? 0, w.percent);
+      }
+    }
+    return top;
+  }
+
+  function exhausted(provider, accounts, now, threshold) {
+    const u = usageOf(provider, accounts, now);
+    return u !== null && u >= threshold;
+  }
+
+  function fieldsFor(target, original, cfg) {
+    if (target === 'codex') return { provider: 'codex', model: cfg.codexModel || '', effort: original.effort || '' };
+    if (target === 'custom') return { provider: 'custom', model: cfg.freeModels?.[0] || '', effort: '', command: cfg.freeCommand };
+    return { provider: original.provider, model: original.model || '', effort: original.effort || '', command: original.command || '' };
+  }
+
+  // Texto na tela que indica limite/cota de um modelo grátis.
+  const QUOTA = /(rate.?limit|quota|too many requests|\b429\b|resource.?exhausted|limit (reached|exceeded)|usage limit|free (tier|usage) (limit|exhausted)|insufficient (credits|balance)|model (is )?(not available|unavailable|deprecated))/i;
+  const quotaOnScreen = (screen) => QUOTA.test(String(screen || '').split('\n').slice(-25).join('\n'));
+
+  // agents: [{ id, name, provider, model, effort, command, status }]
+  // quotaHit: ids dos agentes na reserva cuja tela mostra limite do modelo grátis.
+  // state: { [id]: { original: {provider, model, effort, command}, on: 'codex'|'custom', at } }
+  // Devolve as trocas a fazer: [{ id, name, to: 'codex'|'custom'|'restore', reason, fields }]
+  function decide({ agents, accounts, state = {}, config = {}, now = Date.now(), quotaHit = new Set() }) {
+    const cfg = { ...DEFAULTS, ...config };
+    if (!cfg.enabled) return [];
+    const out = [];
+    const ex = (p) => exhausted(p, accounts, now, cfg.threshold);
+    for (const a of agents || []) {
+      if (a.status === 'working' || a.status === 'calling') continue; // não corta ninguém no meio
+      const s = state[a.id];
+      if (!s) {
+        if (!PAID.includes(a.provider) || !ex(a.provider)) continue;
+        const original = { provider: a.provider, model: a.model || '', effort: a.effort || '', command: a.command || '' };
+        const other = a.provider === 'claude' ? 'codex' : null;
+        const to = cfg.chain && other && !ex(other) ? other : 'custom';
+        out.push({ id: a.id, name: a.name, to, reason: `${a.provider}Out`, original, fields: fieldsFor(to, original, cfg) });
+        continue;
+      }
+      // Já está na reserva.
+      if (a.provider !== s.on) continue; // alguém trocou à mão: não brigamos com isso
+      if (cfg.restore && !ex(s.original.provider)) {
+        out.push({ id: a.id, name: a.name, to: 'restore', reason: 'back', original: s.original, fields: fieldsFor('restore', s.original, cfg) });
+      } else if (s.on === 'codex' && ex('codex')) {
+        out.push({ id: a.id, name: a.name, to: 'custom', reason: 'codexOut', original: s.original, fields: fieldsFor('custom', s.original, cfg) });
+      } else if (s.on === 'custom' && quotaHit.has(a.id)) {
+        // O modelo grátis bateu limite: o próximo da lista (dá a volta; o último costuma ser o local).
+        const list = cfg.freeModels || [];
+        const i = list.indexOf(a.model);
+        const next = list[(i + 1) % list.length];
+        if (list.length > 1 && next && next !== a.model) {
+          out.push({ id: a.id, name: a.name, to: 'nextFree', reason: 'freeOut', original: s.original, fields: { provider: 'custom', model: next, effort: '', command: cfg.freeCommand } });
+        }
+      }
+    }
+    return out;
+  }
+
+  return { decide, usageOf, exhausted, quotaOnScreen, DEFAULTS };
+})();
+
+if (typeof module !== 'undefined') module.exports = Fallback;

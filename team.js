@@ -17,6 +17,15 @@ const Team = (() => {
       return named[0] || null;
     }
 
+    // Quem coordena: o escolhido na Central ou o cargo com "coordena…" na mesma pasta.
+    function isCoordinator(me) {
+      const chosen = getConfig().coordinator;
+      if (chosen) return chosen === me.id;
+      const same = agents().filter((a) => a.cwd === me.cwd);
+      const coord = same.find((a) => /coorden|coordinat|lead|gerente|manager/i.test(a.profession || ''));
+      return !!coord && coord.id === me.id;
+    }
+
     async function boardOf(cwd) {
       const r = await api('/api/boards');
       if (r.error) throw new Error(r.error);
@@ -126,6 +135,23 @@ const Team = (() => {
         const r = await api('/api/notes', { cwd, id: note_id || '', text: body });
         if (r.error) return fail(r.error);
         return ok(note_id ? (body.trim() ? 'Note updated.' : 'Note deleted.') : `Note created: ${r.id || ''}`);
+      },
+
+      async answer_permission(me, { agent_id, option }) {
+        if (!isCoordinator(me)) return fail('Only the coordinator can answer permission menus.');
+        if (getConfig().relay?.enabled === false || getConfig().relay?.approvals === false) return fail('The user turned off permission answers by the coordinator in the Central.');
+        const target = byId(String(agent_id || ''));
+        if (!target) return fail('Unknown agent_id. Use list_agents.');
+        if (target.id === me.id) return fail('You cannot answer your own permission menu: that one stays with the user.');
+        const d = await api(`/api/agents/${target.id}`);
+        if (d.error) return fail(d.error);
+        const opts = d.menu?.options || [];
+        const pick = opts.find((o) => Number(o.n) === Number(option));
+        if (!d.menu || !opts.length) return fail(`${target.name} has no permission menu waiting now.`);
+        if (!pick) return fail(`Option ${option} is not in the menu. Options: ${opts.map((o) => `${o.n}. ${o.text}`).join(' | ')}`);
+        const r = await api(`/api/agents/${target.id}/choose`, { option: Number(pick.n) });
+        if (r.error) return fail(`Could not answer: ${r.error}`);
+        return ok(`Answered ${target.name}: ${pick.n}. ${pick.text}`);
       },
 
       async set_current_task(me, { agent_id, text }) {

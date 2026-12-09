@@ -17,6 +17,7 @@
   let liveBoards = null; // /api/boards
   const tokens = { today: new Map(), week: new Map(), at: 0 };
   const waitingSince = new Map();
+  const relaySince = new Map(); // quem está esperando a dona (resposta nova ou pergunta) desde quando
   let result = null;
   let tab = 'overview';
   let days = 7;
@@ -171,6 +172,8 @@
     for (const a of list) {
       if (a.status === 'calling') waitingSince.has(a.id) || waitingSince.set(a.id, now);
       else waitingSince.delete(a.id);
+      if (Relay.waits(a, relayCfg().approvals)) relaySince.has(a.id) || relaySince.set(a.id, now);
+      else relaySince.delete(a.id);
     }
     result = Metrics.compute({
       now,
@@ -188,6 +191,7 @@
     result.team = list;
     alertIfNeeded();
     setTimeout(runFallback, 0);
+    setTimeout(runRelay, 0);
   }
 
   async function readFiles() {
@@ -1077,8 +1081,8 @@
         await readFiles();
       }, 'small')),
     );
-    if (window.CENTRAL_PHONE) view.append(box, fallbackBox());
-    else view.append(box, fallbackBox(), phoneBox(), dataBox);
+    if (window.CENTRAL_PHONE) view.append(box, relayBox(), fallbackBox());
+    else view.append(box, relayBox(), fallbackBox(), phoneBox(), dataBox);
   }
 
   function fallbackBox() {
@@ -1139,6 +1143,75 @@
     delete state[id];
     config = await window.central.setConfig({ fallbackState: state });
     render();
+  }
+
+  // ---------- Encaminhar para a coordenação ----------
+  // Quem fica "Aguardando você" com uma pergunta comum vai para a coordenadora (Relay).
+  let relayBusy = false;
+  let relayStartAt = 0;
+  const relayCfg = () => ({ ...Relay.DEFAULTS, ...(config.relay || {}) });
+  async function runRelay() {
+    if (window.CENTRAL_PHONE || relayBusy || !relayCfg().enabled || Link.status() !== 'on' || !result) return;
+    const coord = coordinator();
+    if (!coord) return;
+    relayBusy = true;
+    try {
+      const now = Date.now();
+      const d = Relay.decide({ team: result.team, coordinatorId: coord.id, config: relayCfg(), state: config.relayState, now, waitingSince: relaySince });
+      const log = [...(config.relayLog || [])];
+      if (d.startCoordinator && now - relayStartAt > 3 * MIN) {
+        relayStartAt = now;
+        const r = await Link.api(`/api/agents/${coord.id}/start`, { resume: true });
+        log.unshift({ at: new Date().toISOString(), text: r.error ? `Não deu para chamar ${coord.name}: ${errText(r.error)}` : `${coord.name} estava fora; chamei para acompanhar quem espera.` });
+      }
+      if (d.send.length) {
+        const items = [];
+        for (const it of d.send) {
+          const r = await Link.api(`/api/agents/${it.id}`);
+          items.push({ ...it, now, screen: r.error ? '' : r.screen, menu: r.error ? null : r.menu });
+        }
+        const r = await Link.api(`/api/agents/${coord.id}/message`, { text: Relay.message(items, coord.name) });
+        const names = d.send.map((x) => x.name).join(', ');
+        log.unshift({ at: new Date().toISOString(), text: r.error ? `Não deu para avisar ${coord.name} (${names}): ${errText(r.error)}` : `${names} → ${coord.name}` });
+        if (r.error) for (const it of d.send) delete d.state.sent[it.id]; // tenta de novo no próximo ciclo
+      }
+      if (d.escalate.length && config.notify !== false) {
+        window.central.notify('Ainda esperando você', `${d.escalate.map((x) => x.name).join(', ')}: ${coord.name} não resolveu em ${relayCfg().escalate} min.`);
+      }
+      config = await window.central.setConfig({ relayState: d.state, relayLog: log.slice(0, 30) });
+    } finally {
+      relayBusy = false;
+    }
+  }
+
+  function relayBox() {
+    const cfg = relayCfg();
+    const coord = coordinator();
+    const box = section('🧭 Encaminhar para a coordenação', h('span', { class: `status ${cfg.enabled ? 's-working' : 's-away'}` }, cfg.enabled ? 'ligado' : 'desligado'));
+    box.append(h('p', { class: 'hint' }, `Quando um agente fica "Aguardando você" (terminou e respondeu, ou fez uma pergunta), a Central manda o final da tela dele para ${coord ? coord.name : 'quem coordena'}, que repassa o card, responde a dúvida do fluxo ou deixa um resumo para você. Se você deixar, ela também responde os pedidos de permissão (aprova o que é seguro e recusa o que apaga, publica ou sai do projeto). A coordenadora recebe só quando está livre; se estiver fora, a Central chama ela. Quem coordena: o mesmo de "Quem recebe os cards de melhoria", acima.`));
+    const form = h('form', { class: 'goals-form' });
+    const enabled = h('input', { type: 'checkbox', checked: cfg.enabled || null });
+    const minutes = h('input', { type: 'number', min: '1', max: '120', step: '1', value: cfg.minutes, 'aria-label': 'Minutos esperando' });
+    const escalate = h('input', { type: 'number', min: '5', max: '600', step: '5', value: cfg.escalate, 'aria-label': 'Minutos até avisar você' });
+    const approvals = h('input', { type: 'checkbox', checked: cfg.approvals || null });
+    form.append(
+      h('label', { class: 'check' }, enabled, ` Encaminhar para ${coord ? coord.name : 'a coordenação'} quem espera por você`),
+      h('label', { class: 'check' }, approvals, ` ${coord ? coord.name : 'A coordenação'} também responde pedidos de permissão (precisa de "npm run coordenacao:codex" uma vez)`),
+      h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Encaminhar depois de esperar'), h('span', { class: 'goal-input' }, minutes, h('span', { class: 'unit' }, 'min')), h('span', {})),
+      h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Se ainda estiver esperando, me avisar depois de'), h('span', { class: 'goal-input' }, escalate, h('span', { class: 'unit' }, 'min')), h('span', {})),
+      h('div', { class: 'say-row' }, h('span', { class: 'hint' }, coord ? '' : 'Nenhum agente com cargo de coordenação encontrado: escolha um em "Quem recebe os cards de melhoria".'), h('button', { type: 'submit', class: 'primary' }, 'Salvar')),
+    );
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      config = await window.central.setConfig({ relay: { enabled: enabled.checked, approvals: approvals.checked, minutes: Number(minutes.value) || 3, escalate: Number(escalate.value) || 30 } });
+      document.activeElement?.blur();
+      toast('Encaminhamento salvo.');
+      render();
+    });
+    box.append(form);
+    const log = config.relayLog || [];
+    if (log.length) box.append(h('h3', {}, 'Últimos encaminhamentos'), h('ul', { class: 'mini-cards' }, ...log.slice(0, 8).map((l) => h('li', {}, h('span', { class: 'card-title' }, l.text), h('span', { class: 'hint' }, new Date(l.at).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }))))));
+    return box;
   }
 
   // ---------- Celular (a Central do PC serve o painel para o celular) ----------

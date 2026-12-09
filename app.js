@@ -450,7 +450,8 @@
     if (!result || (config.notify === false && config.phonePush === false)) return;
     const now = Date.now();
     const items = [];
-    for (const a of result.attention) if (a.level === 'high') items.push({ key: `att:${a.key}:${a.agentId || a.url || ''}`, text: attentionText(a) });
+    // Tudo do Atenção agora que não é aviso baixo, mais os cards do lançamento parados (um aviso por item novo).
+    for (const a of attentionItems()) if (a.level !== 'low') items.push({ key: `att:${a.sig || a.key}`, text: a.text });
     for (const r of result.risks) if (r.level === 'high') items.push({ key: `risk:${r.key}:${JSON.stringify(r.vars)}`, text: riskText(r).title, daily: true });
     for (const g of result.goals) if (!g.ok) items.push({ key: `goal:${g.key}`, text: `Meta fora: ${GOALS[g.key].label} (${fmtGoal(g, g.value)} · meta ${fmtGoal(g, g.target)})`, daily: true });
     const active = new Set(items.map((i) => i.key));
@@ -465,7 +466,8 @@
     const title = fresh.length === 1 ? 'Central dos Agentes' : `Central dos Agentes · ${fresh.length} alertas`;
     const body = fresh.map((i) => i.text).slice(0, 4).join('\n');
     phonePush(title, body);
-    if (!document.hidden || config.notify === false) return paintBadge();
+    // Janela atrás de outras também conta (antes só avisava com a Central minimizada).
+    if ((!document.hidden && document.hasFocus()) || config.notify === false) return paintBadge();
     window.central.notify(title, body);
   }
   // Notificações: PC e celular ligam e desligam cada um por si (os dois, só um ou nenhum).
@@ -498,6 +500,8 @@
     box.append(pcLine, phoneLine, h('p', { class: 'hint' }, 'Avisam quando alguém espera você, um risco alto aparece, a reserva muda ou a coordenação não resolve a tempo. O do celular chega mesmo com a Central do celular fechada (o PC precisa estar com a Central aberta).'));
     const extra = h('div', { class: 'row-actions' });
     box.append(extra);
+    if ((config.pushLog || []).length)
+      box.append(h('details', { class: 'table-view' }, h('summary', {}, 'Últimos avisos mandados ao celular'), h('ul', { class: 'mini-cards' }, ...config.pushLog.map((x) => h('li', {}, h('span', { class: 'card-title' }, x.title), h('span', { class: 'hint' }, `${new Date(x.at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} · ${x.error ? `erro: ${x.error}` : x.sent ? `entregue ao serviço (${x.sent})` : 'nenhum celular inscrito'}`))))));
     (async () => {
       if (window.CENTRAL_PHONE && window.central.pushState) {
         const st = await window.central.pushState().catch(() => ({ state: 'unsupported' }));
@@ -527,7 +531,11 @@
   // Celular: o PC manda o aviso por Web Push (chega mesmo com a Central do celular fechada).
   function phonePush(title, body, tag) {
     if (window.CENTRAL_PHONE || !window.central.push || config.phonePush === false) return;
-    window.central.push({ op: 'send', title, body, tag }).catch(() => {});
+    // Registro dos envios (aparece em Notificações): sem ele não dá para saber se o PC mandou.
+    window.central.push({ op: 'send', title, body, tag }).then(async (r) => {
+      const entry = { at: new Date().toISOString(), title: String(body || title).split('\n')[0].slice(0, 90), sent: r?.sent ?? 0, error: r?.error || null };
+      config = await window.central.setConfig({ pushLog: [entry, ...(config.pushLog || [])].slice(0, 8) });
+    }).catch(() => {});
   }
   function paintBadge() {
     const n = result ? result.attention.filter((a) => a.level === 'high').length : 0;

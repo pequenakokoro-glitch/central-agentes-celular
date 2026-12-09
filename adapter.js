@@ -82,7 +82,7 @@
         if (Notification.permission !== 'granted' || !('serviceWorker' in navigator)) return false;
         const reg = await navigator.serviceWorker.ready;
         if (await reg.pushManager?.getSubscription()) return true;
-        await reg.showNotification(title, { body, icon: 'icon-v2-192.png', badge: 'badge-96.png', tag: 'central' });
+        await reg.showNotification(title, { body, badge: 'badge-96.png', tag: 'central' });
       } catch {}
       return true;
     },

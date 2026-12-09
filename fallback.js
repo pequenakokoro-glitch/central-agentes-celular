@@ -45,9 +45,19 @@ const Fallback = (() => {
     return { provider: original.provider, model: original.model || '', effort: original.effort || '', command: original.command || '' };
   }
 
+  // A tela do agente pode vir como texto ou como objeto (versões novas do Mini Office): vira texto.
+  const screenText = (s) => {
+    if (s === null || s === undefined) return '';
+    if (typeof s === 'string') return s;
+    if (typeof s === 'number') return String(s);
+    if (Array.isArray(s)) return s.map(screenText).join('\n');
+    for (const k of ['text', 'plain', 'content', 'lines', 'rows', 'output', 'tail', 'screen']) if (s[k] !== undefined && s[k] !== null) return screenText(s[k]);
+    return Object.values(s).filter((v) => typeof v === 'string' || Array.isArray(v)).map(screenText).join('\n');
+  };
+
   // Texto na tela que indica limite/cota de um modelo grátis.
   const QUOTA = /(rate.?limit|quota|too many requests|\b429\b|resource.?exhausted|limit (reached|exceeded)|usage limit|free (tier|usage) (limit|exhausted)|insufficient (credits|balance)|model (is )?(not available|unavailable|deprecated))/i;
-  const quotaOnScreen = (screen) => QUOTA.test(String(screen || '').split('\n').slice(-25).join('\n'));
+  const quotaOnScreen = (screen) => QUOTA.test(screenText(screen).split('\n').slice(-25).join('\n'));
 
   // agents: [{ id, name, provider, model, effort, command, status }]
   // quotaHit: ids dos agentes na reserva cuja tela mostra limite do modelo grátis.
@@ -88,7 +98,7 @@ const Fallback = (() => {
     return out;
   }
 
-  return { decide, usageOf, exhausted, quotaOnScreen, DEFAULTS };
+  return { decide, usageOf, exhausted, quotaOnScreen, screenText, DEFAULTS };
 })();
 
 if (typeof module !== 'undefined') module.exports = Fallback;

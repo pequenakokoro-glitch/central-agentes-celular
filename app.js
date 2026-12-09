@@ -14,6 +14,9 @@
   let files = null; // o que o main leu da pasta do Mini Office
   let config = {};
   let live = null; // /api/state
+  let liveAt = 0; // quando o /api/state respondeu pela última vez
+  const LIVE_STALE = 70 * 1000;
+  const liveFresh = () => !!live && Link.status() === 'on' && Date.now() - liveAt < LIVE_STALE;
   let liveBoards = null; // /api/boards
   const tokens = { today: new Map(), week: new Map(), at: 0 };
   const waitingSince = new Map();
@@ -106,6 +109,7 @@
   }
 
   const ERRORS = {
+    notFound: 'O Mini Office não achou isso: o item não existe mais ou essa função precisa do Mini Office atualizado.',
     offline: 'Sem conexão com o Mini Office. Abra o Mini Office e ligue Ajustes → Celular.',
     timeout: 'O Mini Office demorou para responder.',
     busy: 'Esse agente já está recebendo outra entrega.',
@@ -160,6 +164,8 @@
       doneAt: c.doneAt || byId.get(c.id)?.doneAt || null,
       from: c.from || null,
       hasDetails: c.hasDetails,
+      startedAt: c.startedAt || null,
+      recurring: !!c.recurring,
       run: c.run ? { state: c.run, at: c.runAt, tokens: c.tokens } : null,
     }));
   }
@@ -169,8 +175,10 @@
   }
 
   function statusOf(a) {
+    // Estado velho (conexão caiu ou o Mini Office parou de responder) não vira "livre": mostra "—".
+    if (!liveFresh()) return { status: 'unknown', running: false };
     const l = liveAgent(a.id);
-    if (!l) return { status: live ? 'away' : 'unknown', running: false };
+    if (!l) return { status: 'away', running: false };
     if (!l.running) return { status: 'away', running: false, l };
     const key = l.activity?.key;
     const calling = key === 'approval' || key === 'calling' || l.attention === 'approval' || l.attention === 'question' || l.attention === 'reply' || l.menu;
@@ -228,6 +236,10 @@
       live: Link.status() === 'on',
     });
     result.team = list;
+    if (config.autoDone) {
+      result.insights = result.insights.filter((i) => i.key !== 'reviewPile');
+      result.attention = result.attention.filter((i) => i.key !== 'cardReview');
+    }
     alertIfNeeded();
     setTimeout(runFallback, 0);
     setTimeout(runRelay, 0);
@@ -244,13 +256,46 @@
   }
 
   async function refreshLive() {
-    if (Link.status() !== 'on') return;
+    if (Link.status() !== 'on') return render();
     const [state, boards] = await Promise.all([Link.api('/api/state'), Link.api('/api/boards')]);
-    if (!state.error) live = state;
+    if (!state.error) (live = state), (liveAt = Date.now());
     if (!boards.error) liveBoards = boards;
     render();
-    teamTools.deliverReplies(liveBoards).catch(() => {});
+    teamTools.deliverReplies(liveBoards).then(autoDone).catch(() => {});
     phoneChanged();
+  }
+
+  // Concluir sozinho: a dona não revisa card por card. Card que terminou (revisar) vai para Concluído
+  // depois de 1 min, menos os de espera da coordenação ("[espera: …]"), os recorrentes e os da dona.
+  let autoBusy = false;
+  let boardWriteMissing = false;
+  async function autoDone() {
+    if (window.CENTRAL_PHONE || autoBusy || boardWriteMissing || !config.autoDone || Link.status() !== 'on' || !liveBoards) return;
+    autoBusy = true;
+    try {
+      const pending = config.pendingReplies || {};
+      const moved = [];
+      for (const o of liveBoards.offices || []) {
+        for (const c of o.cards || []) {
+          if (c.run !== 'review' || c.recurring || c.column === 'me' || c.column === 'done' || c.readOnly) continue;
+          if (/^\s*\[espera/i.test(c.title || '') || pending[c.id]) continue;
+          if (c.runAt && Date.now() - new Date(c.runAt).getTime() < 60000) continue;
+          const r = await Link.api('/api/boards/move', { cwd: o.cwd, id: c.id, column: 'done' });
+          if (r.error === 'notFound') {
+            boardWriteMissing = true; // Mini Office antigo: sem mover cards pela conexão
+            break;
+          }
+          if (!r.error) moved.push(c.title);
+        }
+      }
+      if (moved.length) {
+        const log = [{ at: new Date().toISOString(), n: moved.length, titles: moved.slice(0, 5) }, ...(config.autoDoneLog || [])].slice(0, 20);
+        config = await window.central.setConfig({ autoDoneLog: log });
+        setTimeout(refreshLive, 500);
+      }
+    } finally {
+      autoBusy = false;
+    }
   }
 
   let tokensBusy = false;
@@ -601,7 +646,8 @@
       denied: ['off', '● Código do celular trocado: reabra a Central'],
       off: ['off', files?.remoteEnabled === false ? '● Só leitura: ligue Ajustes → Celular no Mini Office' : '● Só leitura'],
     };
-    const [cls, text] = texts[s] || texts.off;
+    let [cls, text] = texts[s] || texts.off;
+    if (s === 'on' && !liveFresh()) [cls, text] = ['wait', live ? `● Sem resposta do Mini Office ${ago(Date.now() - liveAt)}: situação dos agentes oculta` : '● Lendo a situação dos agentes…'];
     pill.className = `link-pill ${cls}`;
     pill.textContent = text;
     paintBadge();
@@ -645,9 +691,27 @@
     const left = h('div', { class: 'col' });
     const right = h('div', { class: 'col' });
     left.append(attentionBox(), chartBox());
-    right.append(goalsSummary(), risksBox(4), teamMini());
+    right.append(...[prBox()].filter(Boolean), goalsSummary(), risksBox(4), teamMini());
     grid.append(left, right);
     view.append(grid);
+  }
+
+  // PRs abertos no GitHub do escritório (pelo gh do PC, junto com as Entregas).
+  function prBox() {
+    if (!window.central.deliveries) return null;
+    loadDeliveries();
+    const d = dlv.data;
+    const pulls = d?.pulls;
+    const box = section('🔀 PRs abertos', h('span', { class: 'count' }, pulls ? String(pulls.length) : '—'), 'pr-box');
+    if (!d) return box.append(h('p', { class: 'hint' }, 'Lendo o GitHub…')), box;
+    if (!pulls) return box.append(h('p', { class: 'hint' }, d.repo ? 'Precisa do gh logado no PC para ler os PRs.' : 'A pasta do escritório não tem repositório no GitHub.')), box;
+    if (!pulls.length) return box.append(h('p', { class: 'hint' }, 'Nenhum PR aberto.')), box;
+    box.append(h('ul', { class: 'mini-cards' }, ...pulls.slice(0, 8).map((p) => h('li', {},
+      h('span', { class: 'card-title', title: p.title }, `#${p.number} ${p.draft ? '(rascunho) ' : ''}${p.title}`),
+      h('span', { class: 'hint' }, `${p.branch} · ${ago(Date.now() - new Date(p.at).getTime())}`),
+      btn('Abrir', () => window.central.openExternal(p.url), 'small')))));
+    if (pulls.length > 8) box.append(h('p', { class: 'hint' }, `e mais ${pulls.length - 8}.`));
+    return box;
   }
 
   function attentionBox() {
@@ -788,7 +852,7 @@
   // ---------- Agentes ----------
   function agentsView(view) {
     const on = Link.status() === 'on';
-    const head = section(`👥 Agentes · ${periodName()}`, h('span', { class: 'hint' }, on ? 'Clique num agente para ver a tela, responder e mandar recado.' : 'Conecte ao Mini Office para os controles.'));
+    const head = section(`👥 Agentes · ${periodName()}`, h('span', { class: 'row-actions' }, h('span', { class: 'hint' }, on ? 'Clique num agente para ver a tela, responder e mandar recado.' : 'Conecte ao Mini Office para os controles.'), btn('+ Novo agente', () => openEditor('new'), 'small primary', 'Contratar um agente (nome sugerido, aparência sorteada ou escolhida)', !on)));
     const cols = [
       ['name', 'Agente'],
       ['status', 'Status'],
@@ -878,8 +942,21 @@
     await act(`/api/agents/${r.id}/stop`, {}, `${r.name} saiu.`);
   }
 
+  // O Mini Office só entrega uma vez: card que já foi entregue e parou (a sessão caiu) volta
+  // como recado para o agente da coluna, com o id para ele ler os detalhes.
+  function resumeText(c) {
+    return `[Central] Retome o card que parou antes de terminar (id ${c.id}): ${c.title}\n\nLeia os detalhes com list_tasks e continue de onde parou. Ao terminar, entregue como de costume.`;
+  }
+  async function deliverCard(c) {
+    if (c.startedAt && !c.recurring && c.column !== 'todo') return Link.api(`/api/agents/${c.column}/message`, { text: resumeText(c) });
+    return Link.api('/api/boards/start', { cwd: officeCwd, id: c.id });
+  }
   async function startCard(cardId) {
-    await act('/api/boards/start', { cwd: officeCwd, id: cardId }, 'Card entregue.');
+    const c = officeCards().find((x) => x.id === cardId);
+    if (!c) return toast('Card não encontrado.', true);
+    const r = await deliverCard(c);
+    toast(r.error ? errText(r.error) : c.startedAt ? 'Card reenviado ao agente.' : 'Card entregue.', !!r.error);
+    setTimeout(refreshLive, 1500);
   }
 
   // ---------- Gaveta do agente ----------
@@ -956,7 +1033,7 @@
       kids.push(controls);
       const theirs = officeCards().filter((c) => c.column === row.id);
       if (theirs.length) kids.push(h('h3', {}, `Cards na coluna (${theirs.length})`), h('ul', { class: 'mini-cards' }, ...theirs.map((c) => h('li', {}, h('span', { class: 'card-title', title: c.title }, c.title), c.run ? h('span', { class: `run r-${c.run.state}` }, RUN[c.run.state] || c.run.state) : btn('Entregar', () => startCard(c.id), 'small')))));
-      if (d.screen) kids.push(h('h3', {}, 'Tela agora'), h('pre', { class: 'screen' }, String(d.screen).split('\n').slice(-30).join('\n')));
+      if (d.screen) kids.push(h('h3', {}, 'Tela agora'), h('pre', { class: 'screen' }, Fallback.screenText(d.screen).split('\n').slice(-30).join('\n')));
       const last = [...(d.chat || [])].reverse().find((m) => m.role === 'assistant');
       if (last) kids.push(h('h3', {}, 'Última resposta'), h('p', { class: 'reply' }, String(last.text).slice(0, 1200)));
       if (d.tasks?.length) kids.push(h('h3', {}, 'Pedidos recentes'), h('ul', { class: 'mini-cards' }, ...d.tasks.map((t) => h('li', {}, h('span', { class: 'card-title', title: t.text }, t.text)))));
@@ -1042,7 +1119,7 @@
     if (!confirm(`Entregar o próximo card para ${targets.length} agente(s)?\n\n${targets.map((r) => `• ${r.name}: ${r.nextCard.title.slice(0, 80)}`).join('\n')}\n\nQuem está fora vai ser ligado.`)) return;
     let ok = 0;
     for (const r of targets) {
-      const res = await Link.api('/api/boards/start', { cwd: officeCwd, id: r.nextCard.id });
+      const res = await deliverCard(r.nextCard);
       if (!res.error) ok++;
     }
     toast(`${ok} de ${targets.length} cards entregues.`, ok < targets.length);
@@ -1097,9 +1174,12 @@
     }
     const notify = h('input', { type: 'checkbox', id: 'g-notify', checked: config.notify !== false || null });
     const sound = h('input', { type: 'checkbox', id: 'g-sound', checked: config.sound !== false || null });
+    const autoDoneBox = h('input', { type: 'checkbox', id: 'g-autodone', checked: config.autoDone || null });
     const coord = h('select', { id: 'g-coord' }, h('option', { value: '' }, 'Automático (cargo com "coordena…")'), ...officeAgents().map((a) => h('option', { value: a.id, selected: a.id === config.coordinator || null }, a.name)));
     form.append(
       h('label', { class: 'check' }, notify, ' Avisar com notificação do sistema quando a janela estiver em segundo plano (pedidos de aprovação, riscos altos e metas fora)'),
+      h('label', { class: 'check' }, autoDoneBox, ' Não espero minha revisão: card que o agente terminou vai sozinho para Concluído (menos os de espera da coordenação)'),
+      boardWriteMissing ? h('p', { class: 'hint bad' }, 'O seu Mini Office ainda não deixa mover nem criar cards pela conexão (falta a atualização). Concluir sozinho, "+ Card" e mover cards voltam a funcionar quando ele for atualizado.') : '',
       h('label', { class: 'check' }, sound, ' Tocar os sons do Mini Office (terminou, pergunta ou pedido de permissão)', ' ', btn('▶ Ouvir', () => { chime('reply'); setTimeout(() => chime('urgent'), 700); }, 'small')),
       h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Quem recebe os cards de melhoria'), coord, h('span', {})),
       h('div', { class: 'say-row' }, h('span', {}), h('button', { type: 'submit', class: 'primary' }, 'Salvar')),
@@ -1111,7 +1191,7 @@
         const v = form.elements[key].value.trim();
         if (v !== '') next[key] = Number(v);
       }
-      config = await window.central.setConfig({ goals: next, notify: notify.checked, sound: sound.checked, coordinator: coord.value || null });
+      config = await window.central.setConfig({ goals: next, notify: notify.checked, sound: sound.checked, autoDone: autoDoneBox.checked, coordinator: coord.value || null });
       document.activeElement?.blur();
       toast('Metas salvas.');
       render();
@@ -1128,8 +1208,8 @@
         await readFiles();
       }, 'small')),
     );
-    if (window.CENTRAL_PHONE) view.append(box, relayBox(), fallbackBox());
-    else view.append(box, relayBox(), fallbackBox(), phoneBox(), dataBox);
+    if (window.CENTRAL_PHONE) view.append(box, autoBox(), relayBox(), cleanBox(), fallbackBox());
+    else view.append(box, autoBox(), relayBox(), cleanBox(), fallbackBox(), phoneBox(), dataBox);
   }
 
   function fallbackBox() {
@@ -1203,7 +1283,17 @@
   // ---------- Editar agentes (passa para o lado sem sair da tela) ----------
   const PROVIDERS = [['claude', 'Claude'], ['codex', 'Codex'], ['custom', 'Outra CLI (IA gratuita)']];
   const EFFORTS = [['', 'padrão'], ['low', 'baixo'], ['medium', 'médio'], ['high', 'alto'], ['xhigh', 'muito alto'], ['max', 'máximo']];
-  const editor = { id: null, profile: null, dirty: false, busy: false, pending: null };
+  const editor = { id: null, profile: null, dirty: false, busy: false, pending: null, look: null, form: null, showParts: false };
+  // Nome sugerido para agente novo: um primeiro nome que ainda não está em uso no escritório.
+  const NAME_IDEAS = ['Ana', 'Bruno', 'Clara', 'Daniel', 'Eva', 'Fábio', 'Gabi', 'Hugo', 'Íris', 'Jonas', 'Kátia', 'Léo', 'Marina', 'Nina', 'Otto', 'Paulo', 'Renata', 'Raul', 'Sara', 'Téo', 'Sílvia', 'Vera', 'Wagner', 'Yara', 'Tânia', 'Alice', 'Bento', 'Cecília', 'Davi', 'Estela', 'Flora', 'Gael', 'Heloísa', 'Ivo', 'Joana', 'Laura', 'Mateus', 'Noah', 'Olga', 'Pietra'];
+  function suggestName(current = '') {
+    const used = new Set((files?.agents || []).map((a) => (a.name || '').toLowerCase()));
+    const free = NAME_IDEAS.filter((n) => !used.has(n.toLowerCase()) && n !== current);
+    const pool = free.length ? free : NAME_IDEAS.filter((n) => n !== current);
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+  const ROW_LABELS = { skin: 'Pele', look: 'Estilo', hairStyle: 'Cabelo', hair: 'Cor do cabelo', eyes: 'Olhos', facialHair: 'Barba', topStyle: 'Blusa', top: 'Cor da blusa', topAccent: 'Detalhe da blusa', bottomStyle: 'Calça ou saia', bottom: 'Cor da calça', shoes: 'Sapatos', accessory: 'Acessório', accessoryColor: 'Cor do acessório', lanyard: 'Crachá' };
+  const Av = () => (typeof HabblaudAvatar !== 'undefined' ? HabblaudAvatar : null);
   let editorEl = null;
 
   function editList() {
@@ -1243,11 +1333,18 @@
     editor.profile = null;
     editor.dirty = false;
     editor.pending = null;
+    editor.look = null;
     editorEl.classList.remove('hidden');
     paintEditor();
-    const r = await Link.api(`/api/agents/${id}/profile`);
+    const [form, r] = await Promise.all([editor.form ? Promise.resolve(editor.form) : Link.api('/api/form'), id === 'new' ? Promise.resolve(null) : Link.api(`/api/agents/${id}/profile`)]);
     if (editor.id !== id) return;
-    editor.profile = r.error ? { error: r.error } : r;
+    if (!form.error) editor.form = form;
+    if (id === 'new') {
+      const d = editor.form?.defaults || {};
+      editor.profile = { name: suggestName(), profession: '', instructions: '', provider: d.provider || 'claude', model: d.model || '', effort: d.effort || '', command: '', appearance: null, cwd: officeCwd };
+      editor.dirty = true; // agente novo: só existe depois de salvar
+    } else editor.profile = r.error ? { error: r.error } : r;
+    editor.look = editor.profile?.appearance || (Av() ? Av().randomAppearance() : null);
     paintEditor();
   }
 
@@ -1269,7 +1366,8 @@
   function stepEditor(dir) {
     const list = editList();
     const i = list.findIndex((a) => a.id === editor.id);
-    if (i < 0 || !list.length) return;
+    if (!list.length) return;
+    if (i < 0) return goEditor(list[dir > 0 ? 0 : list.length - 1].id);
     goEditor(list[(i + dir + list.length) % list.length].id);
   }
 
@@ -1277,7 +1375,7 @@
     const f = editorEl.querySelector('form');
     if (!f) return null;
     const v = (name) => f.elements[name]?.value ?? '';
-    return { name: v('name').trim(), profession: v('profession').trim(), instructions: v('instructions'), provider: v('provider'), model: v('model').trim(), effort: v('effort'), command: v('command').trim() };
+    return { name: v('name').trim(), profession: v('profession').trim(), instructions: v('instructions'), provider: v('provider'), model: v('model').trim(), effort: v('effort'), command: v('command').trim(), cwd: v('cwd') };
   }
 
   async function saveEditor() {
@@ -1287,20 +1385,32 @@
     const row = result?.team.find((a) => a.id === editor.id);
     if (row?.status === 'working' && !confirm(`${fields.name} está trabalhando agora. No Mini Office, salvar nome, cargo, instruções, ferramenta, modelo ou comando reinicia o agente e corta o que ele está fazendo. Salvar mesmo assim?`)) return false;
     editor.busy = true;
-    paintEditor();
-    const body = { ...editor.profile, ...fields, appearance: editor.profile.appearance || undefined };
+    const isNew = editor.id === 'new';
+    const keepForm = readForm();
+    paintEditor(keepForm);
+    const body = { ...editor.profile, ...fields, appearance: editor.look || editor.profile.appearance || undefined };
     delete body.parked;
     delete body.office;
-    delete body.cwd;
-    const r = await Link.api(`/api/agents/${editor.id}/profile`, body);
+    if (isNew) body.cwd = fields.cwd || officeCwd;
+    else delete body.cwd;
+    const r = await Link.api(isNew ? '/api/agents' : `/api/agents/${editor.id}/profile`, body);
     editor.busy = false;
     if (r.error) {
       toast(errText(r.error), true);
-      paintEditor();
+      paintEditor(keepForm);
       return false;
     }
-    editor.profile = { ...editor.profile, ...fields };
     editor.dirty = false;
+    if (isNew) {
+      toast(`${fields.name} contratado e já entrando no escritório.`);
+      setTimeout(async () => {
+        await readFiles();
+        refreshLive();
+        if (r.id && editor.id === 'new') openEditor(r.id);
+      }, 900);
+      return true;
+    }
+    editor.profile = { ...editor.profile, ...fields, appearance: body.appearance };
     toast(r.restarted ? `${fields.name} salvo e reiniciado com as informações novas.` : `${fields.name} salvo.`);
     setTimeout(async () => {
       await readFiles();
@@ -1310,30 +1420,82 @@
     return true;
   }
 
-  function paintEditor() {
+  // Aparência: sorteio ou escolha item por item, com as regras do desenho do Mini Office.
+  function looksPanel() {
+    const A = Av();
+    const box = h('div', { class: 'looks' });
+    if (!A || !editor.look) {
+      box.append(h('p', { class: 'hint' }, 'As imagens chegam do Mini Office pela conexão ao vivo. Assim que chegarem, dá para sortear ou escolher a aparência aqui.'));
+      return box;
+    }
+    const set = (look) => {
+      const keep = editorEl.querySelector('form') ? readForm() : null;
+      editor.look = look;
+      editor.dirty = true;
+      paintEditor(keep);
+    };
+    let preview = null;
+    try {
+      preview = A.fullBodyCanvas(editor.look, 3);
+      preview.className = 'look-preview';
+    } catch {}
+    const actions = h('div', { class: 'look-actions' },
+      btn('🎲 Sortear aparência', () => set(A.randomAppearance()), 'small primary'),
+      btn(editor.showParts ? 'Esconder os itens' : '🎨 Escolher os itens', () => {
+        editor.showParts = !editor.showParts;
+        paintEditor(editorEl.querySelector('form') ? readForm() : null);
+      }, 'small'));
+    box.append(h('div', { class: 'look-top' }, preview || face({ appearance: editor.look }, 'lg'), actions));
+    if (editor.showParts) {
+      const options = A.editorOptions(editor.look);
+      const parts = h('div', { class: 'look-parts' });
+      for (const g of A.EDITOR_GROUPS || []) {
+        const group = h('div', { class: 'look-group' });
+        for (const r of g.rows) {
+          if (A.rowVisible && !A.rowVisible(r, editor.look)) continue;
+          const opts = h('div', { class: 'look-opts' });
+          for (const v of options[r.key] || []) {
+            const isColor = r.kind === 'color';
+            const conflict = A.editorConflict ? A.editorConflict(editor.look, r.key, v) : null;
+            const label = isColor ? v : A.styleLabel ? A.styleLabel(r.key, v) : String(v);
+            const b = h('button', { type: 'button', class: `${isColor ? 'swatch' : 'chip'}${(editor.look[r.key] ?? '') === v ? ' on' : ''}`, title: conflict || label, 'aria-disabled': conflict ? 'true' : null, onclick: () => !conflict && set(A.fitToOptions({ ...editor.look, [r.key]: v })) }, isColor ? '' : label);
+            if (isColor) b.style.setProperty('--swatch', v);
+            opts.append(b);
+          }
+          group.append(h('div', { class: 'look-row' }, h('span', { class: 'look-label' }, ROW_LABELS[r.key] || r.key), opts));
+        }
+        if (group.childNodes.length) parts.append(group);
+      }
+      box.append(parts);
+    }
+    return box;
+  }
+
+  function paintEditor(keepOverride) {
     if (!editorEl || !editor.id) return;
     const list = editList();
     const i = list.findIndex((a) => a.id === editor.id);
-    const a = list[i] || (files?.agents || []).find((x) => x.id === editor.id) || { id: editor.id, name: '…' };
+    const isNew = editor.id === 'new';
+    const a = isNew ? { id: 'new', name: editor.profile?.name || 'Novo agente', appearance: editor.look } : { ...(list[i] || (files?.agents || []).find((x) => x.id === editor.id) || { id: editor.id, name: '…' }), appearance: editor.look || (list[i] || {}).appearance };
     const on = Link.status() === 'on';
-    const pick = h('select', { class: 'editor-pick', 'aria-label': 'Escolher agente', onchange: (e) => goEditor(e.target.value) }, ...list.map((x) => h('option', { value: x.id, selected: x.id === editor.id || null }, `${x.name}${x.profession ? ` · ${x.profession}` : ''}`)));
+    const pick = h('select', { class: 'editor-pick', 'aria-label': 'Escolher agente', onchange: (e) => goEditor(e.target.value) }, isNew ? h('option', { value: 'new', selected: true }, '+ Novo agente') : null, ...list.map((x) => h('option', { value: x.id, selected: x.id === editor.id || null }, `${x.name}${x.profession ? ` · ${x.profession}` : ''}`)));
     const head = h(
       'div',
       { class: 'editor-head' },
       btn('‹', () => stepEditor(-1), 'nav', 'Agente anterior (Alt+←)'),
       face(a, 'lg'),
-      h('div', { class: 'editor-who' }, pick, h('div', { class: 'role' }, i >= 0 ? `${i + 1} de ${list.length} · deslize para o lado ou use Alt+← →` : '')),
+      h('div', { class: 'editor-who' }, pick, h('div', { class: 'role' }, isNew ? 'Agente novo: ele entra no escritório quando você salvar' : i >= 0 ? `${i + 1} de ${list.length} · deslize para o lado ou use Alt+← →` : '')),
       btn('›', () => stepEditor(1), 'nav', 'Próximo agente (Alt+→)'),
       btn('×', closeEditor, 'close', 'Fechar (Esc)'),
     );
     // A tira com todos: toque para pular direto.
-    const strip = h('div', { class: 'editor-strip' }, ...list.map((x) => h('button', { type: 'button', class: `strip-item${x.id === editor.id ? ' on' : ''}`, title: x.name, onclick: () => goEditor(x.id) }, face(x, 'sm'), h('span', {}, x.name))));
+    const strip = h('div', { class: 'editor-strip' }, h('button', { type: 'button', class: `strip-item new${isNew ? ' on' : ''}`, title: 'Contratar um agente novo', onclick: () => goEditor('new') }, h('span', { class: 'face face-sm face-letter' }, '+'), h('span', {}, 'Novo')), ...list.map((x) => h('button', { type: 'button', class: `strip-item${x.id === editor.id ? ' on' : ''}`, title: x.name, onclick: () => goEditor(x.id) }, face(x, 'sm'), h('span', {}, x.name))));
     const kids = [head, strip];
     if (editor.pending) {
       const next = list.find((x) => x.id === editor.pending);
       kids.push(
         h('div', { class: 'editor-pending' },
-          h('span', {}, `Você mudou ${editor.profile?.name || a.name}. Antes de ir para ${next?.name || 'o próximo'}:`),
+          h('span', {}, isNew ? `O agente novo ainda não foi salvo. Antes de ir para ${next?.name || 'o próximo'}:` : `Você mudou ${editor.profile?.name || a.name}. Antes de ir para ${next?.name || 'o próximo'}:`),
           btn('Salvar e ir', async () => {
             const target = editor.pending;
             if (await saveEditor()) openEditor(target);
@@ -1364,9 +1526,21 @@
       syncCmd();
       const ta = h('textarea', { name: 'instructions', rows: 14, maxlength: '20000' });
       ta.value = p.instructions || '';
-      form.append(
+      const nameInput = h('input', { name: 'name', type: 'text', value: p.name || '', maxlength: '80', required: true });
+      const dice = btn('🎲', () => {
+        nameInput.value = suggestName(nameInput.value);
+        nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      }, 'small', 'Sugerir outro nome');
+      const models = editor.form?.models?.[provider.value] || ['opus', 'sonnet', 'haiku', 'fable'];
+      provider.addEventListener('change', () => {
+        const dl = form.querySelector('#editor-models');
+        if (dl) dl.replaceChildren(...(editor.form?.models?.[provider.value] || []).map((m) => h('option', { value: m })));
+      });
+      form.append(...[
+        looksPanel(),
+        isNew && (editor.form?.offices || []).length > 1 ? field('Escritório', h('select', { name: 'cwd' }, ...editor.form.offices.map((o) => h('option', { value: o.cwd, selected: o.cwd === (p.cwd || officeCwd) || null }, o.name)))) : null,
         h('div', { class: 'editor-row' },
-          field('Nome', h('input', { name: 'name', type: 'text', value: p.name || '', maxlength: '80', required: true })),
+          field('Nome', h('span', { class: 'name-pair' }, nameInput, dice)),
           field('Cargo', h('input', { name: 'profession', type: 'text', value: p.profession || '', maxlength: '120' }))),
         h('div', { class: 'editor-row three' },
           field('Ferramenta', provider),
@@ -1374,23 +1548,23 @@
           field('Esforço', h('select', { name: 'effort' }, ...EFFORTS.map(([v, t]) => h('option', { value: v, selected: (p.effort || '') === v || null }, t))))),
         cmdField,
         field('Instruções', ta, `${(p.instructions || '').length.toLocaleString('pt-BR')} de 20.000 caracteres`),
-        h('datalist', { id: 'editor-models' }, ...['opus', 'sonnet', 'haiku', 'fable'].map((m) => h('option', { value: m }))),
+        h('datalist', { id: 'editor-models' }, ...models.map((m) => h('option', { value: m }))),
         h('div', { class: 'say-row' },
-          h('span', { class: 'hint' }, p.office ? `Escritório: ${p.office}. A aparência se muda no Mini Office.` : 'A aparência se muda no Mini Office.'),
-          h('button', { type: 'submit', class: 'primary', disabled: editor.busy || null }, editor.busy ? 'Salvando…' : editor.dirty ? 'Salvar (Ctrl+S)' : 'Salvo')),
-      );
+          h('span', { class: 'hint' }, isNew ? 'Ele entra no escritório e começa a trabalhar assim que for contratado.' : p.office ? `Escritório: ${p.office}.` : ''),
+          h('button', { type: 'submit', class: 'primary', disabled: editor.busy || null }, editor.busy ? 'Salvando…' : isNew ? 'Contratar' : editor.dirty ? 'Salvar (Ctrl+S)' : 'Salvo')),
+      ].filter(Boolean));
       form.addEventListener('input', (e) => {
         if (e.target === ta) ta.closest('.editor-field').querySelector('.hint').textContent = `${ta.value.length.toLocaleString('pt-BR')} de 20.000 caracteres`;
         if (!editor.dirty) {
           editor.dirty = true;
           const b = form.querySelector('button[type=submit]');
-          if (b) b.textContent = 'Salvar (Ctrl+S)';
+          if (b && !isNew) b.textContent = 'Salvar (Ctrl+S)';
         }
       });
       kids.push(form);
     }
     // Mantém o que estava sendo digitado quando a tela é repintada (só repinta fora da digitação).
-    const keep = editor.dirty ? readForm() : null;
+    const keep = keepOverride || (editor.dirty && editorEl.querySelector('form') ? readForm() : null);
     editorEl.replaceChildren(h('div', { class: 'editor' }, ...kids));
     if (keep) {
       const f = editorEl.querySelector('form');
@@ -1414,7 +1588,7 @@
     } finally {
       dlv.loading = false;
     }
-    if (tab === 'deliveries') render();
+    if (tab === 'deliveries' || tab === 'overview') render();
   }
 
   function stageChips(st, d) {
@@ -1503,6 +1677,134 @@
     view.append(grid);
   }
 
+  // ---------- Conversa nova automática (Clean) ----------
+  let cleanBusy = false;
+  const cleanCfg = () => ({ ...Clean.DEFAULTS, ...(config.clean || {}) });
+  const cleaning = () => new Set(Object.keys(config.cleanState || {}));
+  async function runClean() {
+    if (window.CENTRAL_PHONE || cleanBusy || !window.central.sessions || Link.status() !== 'on' || !result) return;
+    if (!cleanCfg().enabled && !Object.keys(config.cleanState || {}).length) return;
+    cleanBusy = true;
+    try {
+      const sizes = await window.central.sessions();
+      const rowsById = new Map((result.rows || []).map((r) => [r.id, r]));
+      const team = result.team.map((a) => ({ ...a, runningCard: rowsById.get(a.id)?.runningCard || null }));
+      const skip = new Set(Object.keys(config.fallbackState || {}));
+      const d = Clean.decide({ team, sizes, config: cleanCfg(), state: config.cleanState, done: config.cleanDone, now: Date.now(), skip });
+      const done = { ...(config.cleanDone || {}) };
+      const log = [...(config.cleanLog || [])];
+      for (const x of d.actions) {
+        if (x.step === 'ask') {
+          const r = await Link.api(`/api/agents/${x.id}/message`, { text: Clean.askText(x.name, x.mb) });
+          log.unshift({ at: new Date().toISOString(), text: r.error ? `${x.name}: não deu para pedir o bilhete (${errText(r.error)})` : `${x.name}: conversa com ${x.mb} MB, pedi o bilhete` });
+          if (r.error) delete d.state[x.id];
+        } else if (x.step === 'restart') {
+          done[x.id] = Date.now();
+          const stop = await Link.api(`/api/agents/${x.id}/stop`, {});
+          await new Promise((ok) => setTimeout(ok, 4000));
+          const start = await Link.api(`/api/agents/${x.id}/start`, {});
+          if (stop.error || start.error) {
+            log.unshift({ at: new Date().toISOString(), text: `${x.name}: não deu para abrir a conversa nova (${errText(stop.error || start.error)})` });
+            continue;
+          }
+          setTimeout(() => Link.api(`/api/agents/${x.id}/message`, { text: Clean.resumeText(x.name) }).catch(() => {}), 12000);
+          log.unshift({ at: new Date().toISOString(), text: `${x.name}: conversa nova aberta, continua pelo bilhete` });
+        } else if (x.step === 'abort') {
+          log.unshift({ at: new Date().toISOString(), text: `${(files?.agents || []).find((a) => a.id === x.id)?.name || x.id}: não respondeu o bilhete; conversa mantida` });
+        }
+      }
+      if (d.actions.length || JSON.stringify(d.state) !== JSON.stringify(config.cleanState || {})) {
+        config = await window.central.setConfig({ cleanState: d.state, cleanDone: done, cleanLog: log.slice(0, 30) });
+        if (d.actions.some((x) => x.step === 'restart')) setTimeout(refreshLive, 2000);
+      }
+    } finally {
+      cleanBusy = false;
+    }
+  }
+  setInterval(runClean, 60000);
+
+  function cleanBox() {
+    const cfg = cleanCfg();
+    const box = section('🧹 Conversa nova automática', h('span', { class: `status ${cfg.enabled ? 's-working' : 's-away'}` }, cfg.enabled ? 'ligada' : 'desligada'));
+    box.append(h('p', { class: 'hint' }, 'Conversa longa gasta muito token: cada pedido reenvia a conversa inteira. Quando a sessão de um agente passa do tamanho abaixo, a Central pede um bilhete de passagem nas notas, encerra e liga o agente numa conversa nova, e ele continua pelo bilhete. Só com o agente livre e sem card no meio; no máximo uma vez por hora para cada um.'));
+    const form = h('form', { class: 'goals-form' });
+    const enabled = h('input', { type: 'checkbox', checked: cfg.enabled || null });
+    const mb = h('input', { type: 'number', min: '1', max: '200', step: '1', value: cfg.mb, 'aria-label': 'Tamanho máximo da sessão' });
+    form.append(
+      h('label', { class: 'check' }, enabled, ' Abrir conversa nova sozinha quando a sessão ficar grande'),
+      h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Tamanho máximo da sessão'), h('span', { class: 'goal-input' }, mb, h('span', { class: 'unit' }, 'MB')), h('span', {})),
+      h('div', { class: 'say-row' }, h('span', { class: 'hint' }, ''), h('button', { type: 'submit', class: 'primary' }, 'Salvar')),
+    );
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      config = await window.central.setConfig({ clean: { enabled: enabled.checked, mb: Math.max(1, Number(mb.value) || 4) } });
+      document.activeElement?.blur();
+      toast('Conversa nova automática salva.');
+      render();
+      runClean();
+    });
+    box.append(form);
+    const log = config.cleanLog || [];
+    if (log.length) box.append(h('h3', {}, 'Últimas limpezas'), h('ul', { class: 'mini-cards' }, ...log.slice(0, 8).map((l) => h('li', {}, h('span', { class: 'card-title' }, l.text), h('span', { class: 'hint' }, new Date(l.at).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }))))));
+    return box;
+  }
+
+  // ---------- Equipe no automático ----------
+  // A dona não é intermediária: liga a coordenadora, entrega o próximo card a quem está livre e
+  // cutuca a coordenadora quando alguém fica sem card (Auto).
+  let autoBusy2 = false;
+  const autoCfg = () => ({ ...Auto.DEFAULTS, ...(config.auto || {}) });
+  async function runAuto() {
+    if (window.CENTRAL_PHONE || autoBusy2 || !autoCfg().enabled || !liveFresh() || !result) return;
+    const coord = coordinator();
+    autoBusy2 = true;
+    try {
+      const rowsById = new Map((result.rows || []).map((r) => [r.id, r]));
+      const rows = result.team.map((a) => ({ ...a, runningCard: rowsById.get(a.id)?.runningCard || null }));
+      const skip = new Set([...Object.keys(config.fallbackState || {}), ...cleaning()]);
+      const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip });
+      const log = [...(config.autoLog || [])];
+      const note = (text) => log.unshift({ at: new Date().toISOString(), text });
+      for (const x of d.actions) {
+        if (x.kind === 'wake') {
+          const r = await Link.api(`/api/agents/${x.id}/message`, { text: Auto.wakeText() });
+          note(r.error ? `${x.name} estava fora; não deu para ligar (${errText(r.error)})` : `${x.name} estava fora: liguei para a conferência`);
+        } else if (x.kind === 'start') {
+          const card = officeCards().find((c) => c.id === x.cardId);
+          const r = card ? await deliverCard(card) : { error: 'notFound' };
+          note(r.error ? `${x.name} livre: não deu para entregar "${x.title.slice(0, 60)}" (${errText(r.error)})` : `${x.name} livre: entreguei "${x.title.slice(0, 70)}"`);
+        } else if (x.kind === 'nudge') {
+          const r = await Link.api(`/api/agents/${x.id}/message`, { text: x.text });
+          note(r.error ? `Não deu para avisar ${x.name} (${errText(r.error)})` : `Avisei ${x.name}: ${x.text.split('. Distribua')[0].replace('[Central] ', '')}`);
+        }
+      }
+      if (d.actions.length || JSON.stringify(d.state) !== JSON.stringify(config.autoState || {})) {
+        config = await window.central.setConfig({ autoState: d.state, autoLog: log.slice(0, 40) });
+        if (d.actions.length) setTimeout(refreshLive, 3000);
+      }
+    } finally {
+      autoBusy2 = false;
+    }
+  }
+  setInterval(runAuto, 60000);
+
+  function autoBox() {
+    const cfg = autoCfg();
+    const box = section('🤖 Equipe no automático', h('span', { class: `status ${cfg.enabled ? 's-working' : 's-away'}` }, cfg.enabled ? 'ligado' : 'desligado'));
+    box.append(h('p', { class: 'hint' }, 'Você não precisa ser intermediária. A cada minuto a Central liga a coordenação se ela estiver fora, entrega o próximo card da coluna para quem está livre (nunca os marcados [espera], [pausado] ou bloqueados) e avisa a coordenação quando alguém está livre sem card e há fila.'));
+    const enabled = h('input', { type: 'checkbox', checked: cfg.enabled || null });
+    enabled.addEventListener('change', async () => {
+      config = await window.central.setConfig({ auto: { ...cfg, enabled: enabled.checked } });
+      toast(enabled.checked ? 'Equipe no automático.' : 'Automático desligado.');
+      render();
+      runAuto();
+    });
+    box.append(h('label', { class: 'check' }, enabled, ' Deixar a equipe andar sozinha'));
+    const log = config.autoLog || [];
+    if (log.length) box.append(h('h3', {}, 'O que a Central fez'), h('ul', { class: 'mini-cards' }, ...log.slice(0, 10).map((l) => h('li', {}, h('span', { class: 'card-title' }, l.text), h('span', { class: 'hint' }, new Date(l.at).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }))))));
+    return box;
+  }
+
   // ---------- Encaminhar para a coordenação ----------
   // Quem fica "Aguardando você" com uma pergunta comum vai para a coordenadora (Relay).
   let relayBusy = false;
@@ -1515,7 +1817,7 @@
     relayBusy = true;
     try {
       const now = Date.now();
-      const d = Relay.decide({ team: result.team, coordinatorId: coord.id, config: relayCfg(), state: config.relayState, now, waitingSince: relaySince });
+      const d = Relay.decide({ team: result.team.filter((a) => !cleaning().has(a.id)), coordinatorId: coord.id, config: relayCfg(), state: config.relayState, now, waitingSince: relaySince });
       const log = [...(config.relayLog || [])];
       if (d.startCoordinator && now - relayStartAt > 3 * MIN) {
         relayStartAt = now;
@@ -1549,19 +1851,19 @@
     box.append(h('p', { class: 'hint' }, `Quando um agente fica "Aguardando você" (terminou e respondeu, ou fez uma pergunta), a Central manda o final da tela dele para ${coord ? coord.name : 'quem coordena'}, que repassa o card, responde a dúvida do fluxo ou deixa um resumo para você. Se você deixar, ela também responde os pedidos de permissão (aprova o que é seguro e recusa o que apaga, publica ou sai do projeto). A coordenadora recebe só quando está livre; se estiver fora, a Central chama ela. Quem coordena: o mesmo de "Quem recebe os cards de melhoria", acima.`));
     const form = h('form', { class: 'goals-form' });
     const enabled = h('input', { type: 'checkbox', checked: cfg.enabled || null });
-    const minutes = h('input', { type: 'number', min: '1', max: '120', step: '1', value: cfg.minutes, 'aria-label': 'Minutos esperando' });
+    const minutes = h('input', { type: 'number', min: '0', max: '120', step: '1', value: cfg.minutes, 'aria-label': 'Minutos esperando' });
     const escalate = h('input', { type: 'number', min: '5', max: '600', step: '5', value: cfg.escalate, 'aria-label': 'Minutos até avisar você' });
     const approvals = h('input', { type: 'checkbox', checked: cfg.approvals || null });
     form.append(
       h('label', { class: 'check' }, enabled, ` Encaminhar para ${coord ? coord.name : 'a coordenação'} quem espera por você`),
       h('label', { class: 'check' }, approvals, ` ${coord ? coord.name : 'A coordenação'} também responde pedidos de permissão (precisa de "npm run coordenacao:codex" uma vez)`),
-      h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Encaminhar depois de esperar'), h('span', { class: 'goal-input' }, minutes, h('span', { class: 'unit' }, 'min')), h('span', {})),
+      h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Encaminhar depois de esperar (0 = assim que chamar)'), h('span', { class: 'goal-input' }, minutes, h('span', { class: 'unit' }, 'min')), h('span', {})),
       h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Se ainda estiver esperando, me avisar depois de'), h('span', { class: 'goal-input' }, escalate, h('span', { class: 'unit' }, 'min')), h('span', {})),
       h('div', { class: 'say-row' }, h('span', { class: 'hint' }, coord ? '' : 'Nenhum agente com cargo de coordenação encontrado: escolha um em "Quem recebe os cards de melhoria".'), h('button', { type: 'submit', class: 'primary' }, 'Salvar')),
     );
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      config = await window.central.setConfig({ relay: { enabled: enabled.checked, approvals: approvals.checked, minutes: Number(minutes.value) || 3, escalate: Number(escalate.value) || 30 } });
+      config = await window.central.setConfig({ relay: { enabled: enabled.checked, approvals: approvals.checked, minutes: Math.max(0, Number(minutes.value) || 0), escalate: Number(escalate.value) || 30 } });
       document.activeElement?.blur();
       toast('Encaminhamento salvo.');
       render();

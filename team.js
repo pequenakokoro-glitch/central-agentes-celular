@@ -12,6 +12,8 @@ const Team = (() => {
     const byId = (id) => agents().find((a) => a.id === id) || null;
 
     function who(agent) {
+      // A própria dona do app, pela ponte local (com o token): ações da Central em nome dela.
+      if (agent?.id === 'dona') return { id: 'dona', name: files()?.me?.name || 'Dona do app', cwd: agent.cwd || getConfig().office || agents()[0]?.cwd || '' };
       if (agent?.id && byId(agent.id)) return byId(agent.id);
       const named = agents().filter((a) => a.name === agent?.name);
       return named[0] || null;
@@ -62,7 +64,13 @@ const Team = (() => {
         const text = String(task || '').trim();
         if (!text) return fail('Empty task.');
         const r = await api('/api/boards/add', { cwd: target.cwd, title: firstLine(text), details: `${text}\n\n(de ${me.name})`, column: target.id, start: true });
-        if (r.error) return fail(`Could not deliver: ${r.error}`);
+        if (r.error === 'notFound' && !r.ok) {
+          // Mini Office sem a API de cards (versão antiga): entrega como recado direto.
+          const m = await api(`/api/agents/${target.id}/message`, { text: `[Tarefa de ${me.name}] ${text}` });
+          if (m.error) return fail(`Could not deliver: ${m.error}`);
+          return ok(`Delivered to ${target.name} as a direct message (this Mini Office version cannot create cards, so the answer does not come back automatically).`);
+        }
+        if (r.error && !r.ok) return fail(`Could not deliver: ${r.error}`);
         const board = await boardOf(target.cwd).catch(() => null);
         const card = board?.cards.filter((c) => c.column === target.id && c.title === firstLine(text)).pop();
         if (reply !== false && card) {
@@ -152,6 +160,38 @@ const Team = (() => {
         const r = await api(`/api/agents/${target.id}/choose`, { option: Number(pick.n) });
         if (r.error) return fail(`Could not answer: ${r.error}`);
         return ok(`Answered ${target.name}: ${pick.n}. ${pick.text}`);
+      },
+
+      // Só a dona (pela ponte local): o fim da tela de um agente e o menu aberto, para conferir sem abrir o Mini Office.
+      async agent_screen(me, { agent_id, lines = 40 }) {
+        if (me.id !== 'dona') return fail('Only the app owner can read screens.');
+        const target = byId(String(agent_id || ''));
+        if (!target) return fail('Unknown agent_id. Use list_agents.');
+        const d = await api(`/api/agents/${target.id}`);
+        if (d.error) return fail(d.error);
+        const raw = d.screen;
+        const text = typeof raw === 'string' ? raw : Array.isArray(raw?.lines) ? raw.lines.join('\n') : '';
+        const tail = text.split('\n').slice(-Math.min(Math.max(Number(lines) || 40, 5), 200)).join('\n');
+        const menu = d.menu?.options?.length ? `\n\nMenu: ${d.menu.options.map((o) => `${o.n}. ${o.text}`).join(' | ')}` : '';
+        return ok(`${target.name}: ${d.agent?.running ? 'no escritório' : 'fora'}${d.agent?.attention ? ` · ${d.agent.attention}` : ''}\n\n${tail}${menu}`);
+      },
+
+      // Só a dona (pela ponte local, com o token): troca nome, cargo ou instruções de um agente.
+      // Não aparece para os agentes (bin/mcp-equipe.js não lista).
+      async edit_agent(me, { agent_id, fields }) {
+        if (me.id !== 'dona') return fail('Only the app owner can edit agents.');
+        const target = byId(String(agent_id || ''));
+        if (!target) return fail('Unknown agent_id. Use list_agents.');
+        const allowed = ['name', 'profession', 'instructions', 'provider', 'model', 'effort', 'command'];
+        const change = Object.fromEntries(Object.entries(fields || {}).filter(([k, v]) => allowed.includes(k) && typeof v === 'string'));
+        if (!Object.keys(change).length) return fail(`Nothing to change. Fields: ${allowed.join(', ')}`);
+        if ((change.instructions || '').length > 20000) return fail('Instructions are longer than 20000 characters.');
+        const p = await api(`/api/agents/${target.id}/profile`);
+        if (p.error || !p.name) return fail(p.error || 'Could not read the profile.');
+        const body = { name: p.name, profession: p.profession || '', instructions: p.instructions || '', appearance: p.appearance || undefined, provider: p.provider, model: p.model || '', effort: p.effort || '', command: p.command || '', ...change };
+        const r = await api(`/api/agents/${target.id}/profile`, body);
+        if (r.error) return fail(`Could not save: ${r.error}`);
+        return ok(`Saved ${Object.keys(change).join(', ')} for ${body.name}.`);
       },
 
       async set_current_task(me, { agent_id, text }) {

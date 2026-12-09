@@ -5,7 +5,7 @@
 // Puro: recebe o time e devolve o que fazer; quem chama faz as chamadas.
 (function (root) {
   const MIN = 60 * 1000;
-  const DEFAULTS = { enabled: false, minutes: 3, escalate: 30, approvals: true };
+  const DEFAULTS = { enabled: false, minutes: 0, escalate: 30, approvals: true };
 
   // O Mini Office marca quem espera a dona: 'reply' (terminou e respondeu), 'question' (pergunta) ou
   // 'approval' (permissão, com menu). Permissão só vai com approvals ligado.
@@ -48,10 +48,20 @@
     return { ...out, state: { sent, escalated } };
   }
 
+  // A tela do agente pode vir como texto ou como objeto (versões novas do Mini Office): vira texto.
+  const screenText = (s) => {
+    if (s === null || s === undefined) return '';
+    if (typeof s === 'string') return s;
+    if (typeof s === 'number') return String(s);
+    if (Array.isArray(s)) return s.map(screenText).join('\n');
+    for (const k of ['text', 'plain', 'content', 'lines', 'rows', 'output', 'tail', 'screen']) if (s[k] !== undefined && s[k] !== null) return screenText(s[k]);
+    return Object.values(s).filter((v) => typeof v === 'string' || Array.isArray(v)).map(screenText).join('\n');
+  };
+
   function message(items, coordName) {
     const parts = items.map((i) => {
       const mins = Math.max(1, Math.round((i.now - i.since) / MIN));
-      const tail = String(i.screen || '').split('\n').map((l) => l.trimEnd()).filter((l, n, all) => l || (n > 0 && all[n - 1])).slice(-25).join('\n').trim();
+      const tail = screenText(i.screen).split('\n').map((l) => l.trimEnd()).filter((l, n, all) => l || (n > 0 && all[n - 1])).slice(-15).join('\n').trim();
       const menu = i.menu?.options?.length ? `\nPEDIDO DE PERMISSÃO${i.menu.question ? `: ${i.menu.question}` : ''}\n${i.menu.options.map((o) => `  ${o.n}. ${o.text}`).join('\n')}\n(id para answer_permission: ${i.id})` : '';
       return `— ${i.name}${i.profession ? ` (${i.profession})` : ''}, esperando há ${mins} min. Final da tela:\n${tail || '(tela vazia)'}${menu}`;
     });

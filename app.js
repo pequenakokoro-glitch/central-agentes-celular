@@ -2314,6 +2314,9 @@
           // "Ciente": Esc no campo vazio só tira a marca de "respondeu" no Mini Office; não gasta token.
           const r = await Link.api(`/api/agents/${x.id}/keys`, { key: 'esc' });
           note(r.error ? `${x.name} respondeu: não deu para dar ciente (${errText(r.error)})` : `${x.name} terminou e respondeu (a coordenação já recebeu): dei ciente e saiu do Atenção agora`);
+        } else if (x.kind === 'poke') {
+          const r = await Link.api(`/api/agents/${x.id}/message`, { text: x.text });
+          note(r.error ? `${x.name} parou no meio de "${x.title.slice(0, 60)}": não deu para mandar continuar (${errText(r.error)})` : `${x.name} parou no meio de "${x.title.slice(0, 70)}" sem pergunta: mandei continuar`);
         } else if (x.kind === 'nudge') {
           const r = await Link.api(`/api/agents/${x.id}/message`, { text: x.text });
           note(r.error ? `Não deu para avisar ${x.name} (${errText(r.error)})` : `Avisei ${x.name}: ${x.text.split(/\. Distribua|\n/)[0].replace('[Central] ', '').slice(0, 160)}`);

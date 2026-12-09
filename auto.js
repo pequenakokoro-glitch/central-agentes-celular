@@ -16,6 +16,7 @@
   const IDLE_LONG = 3 * MIN; // alguém livre sem card há tanto tempo: avisa mesmo com a coordenadora ocupada
   const REPLY_ACK = 3 * MIN; // terminou, respondeu e não tem mais card: a Central dá ciente (Esc) e ele sai do Atenção agora
   const ACK_AGAIN = 10 * MIN;
+  const POKE_AGAIN = 15 * MIN; // parou no meio do card: manda continuar, e de novo a cada 15 min se seguir parado
   const WAKE_AGENT = 10 * MIN; // agente fora com card: chama e entrega (um por vez)
   // Itens do Atenção agora que a própria Central resolve (sem gastar token); o resto é da coordenação.
   const CENTRAL_KEYS = new Set(['reply']); // o resto a Central tenta, mas a coordenação também vê (o card pode estar em espera, ou ser Done)
@@ -60,6 +61,8 @@
     const queue = (id) => cards.filter((c) => c.column === id && startable(c) && !tried[c.id] && !resumed[c.id]).sort((a, b) => (priority(b) ? 1 : 0) - (priority(a) ? 1 : 0));
     const acked = Object.fromEntries(Object.entries(st.acked || {}).filter(([, at]) => now - at < ACK_AGAIN));
     const woke = Object.fromEntries(Object.entries(st.woke || {}).filter(([, at]) => now - at < WAKE_AGENT));
+    const poked = Object.fromEntries(Object.entries(st.poked || {}).filter(([, at]) => now - at < POKE_AGAIN));
+    const stopped = {}; // parado no meio do card: desde quando
     const role = (a) => String(a.profession || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/(or|ora|a|o)\b/g, '').trim();
 
     const coord = rows.find((r) => r.id === coordinatorId);
@@ -85,6 +88,15 @@
       // "Chamando você" sem pergunta nem menu (ex.: aviso de que parou) ou "respondeu": nada para a dona fazer.
       // Depois de 3 min: com card, entrega o próximo (isso já tira a espera); sem card, dá ciente.
       const noAction = a.status === 'calling' && !a.menu && (a.attention === 'reply' || !a.rawAttention) && a.rawAttention !== 'approval' && a.rawAttention !== 'question';
+      // Parou no meio do card (prompt livre, card ainda "em andamento", sem pergunta): depois de 3 min a Central manda continuar.
+      if (a.runningCard?.run?.state === 'running' && !a.menu && (a.status === 'idle' || noAction) && !gave[a.id]) {
+        stopped[a.id] = st.stopped?.[a.id] || now;
+        if (now - stopped[a.id] >= REPLY_ACK && !poked[a.id]) {
+          actions.push({ kind: 'poke', id: a.id, name: a.name, cardId: a.runningCard.id, title: a.runningCard.title || '', text: pokeText(a.runningCard) });
+          poked[a.id] = now;
+        }
+        continue;
+      }
       if (noAction && !a.runningCard && !gave[a.id]) {
         seen[a.id] = st.seen?.[a.id] || now;
         if (now - seen[a.id] >= REPLY_ACK) {
@@ -155,7 +167,7 @@
       actions.push({ kind: 'nudge', id: coord.id, name: coord.name, text: asking ? text.replace('[Central]', '[Central] A dona não responde perguntas de processo: decida pelas suas instruções e pelo AGENTS.md e siga. Só aprovação de produção na Play ou gasto de dinheiro espera por ela.') : text });
       st.nudgeAt = now;
     }
-    return { actions, state: { ...st, seen, queued, idleSince, cards: tried, resumed, gave, acked, woke } };
+    return { actions, state: { ...st, seen, queued, idleSince, cards: tried, resumed, gave, acked, woke, poked, stopped } };
   }
 
   function nudgeText(idle, lines, todo, finished = 0, attention = []) {
@@ -178,11 +190,15 @@
     });
   }
 
+  function pokeText(card) {
+    return `[Central] Você parou no meio do card "${String(card.title || '').slice(0, 80)}" (${card.id}) e não há pergunta para a dona. Continue agora até terminar, sem esperar ninguém. Se já terminou, diga o resultado em uma linha. Se depende de algo, escreva o motivo no título com [espera: …] e pegue o próximo card da sua coluna.`;
+  }
+
   function wakeText() {
     return '[Central] A Central te ligou porque você estava fora e a equipe parou. Faça a conferência da skill coordenacao-kanban agora: quem espera por você, quadro limpo, e um card para cada pessoa livre.';
   }
 
-  const api = { decide, wakeText, nudgeText, startable, repliedMessages, DEFAULTS, CENTRAL_KEYS };
+  const api = { decide, wakeText, pokeText, nudgeText, startable, repliedMessages, DEFAULTS, CENTRAL_KEYS };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.Auto = api;
 })(typeof window !== 'undefined' ? window : globalThis);

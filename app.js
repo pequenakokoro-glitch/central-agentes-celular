@@ -545,7 +545,19 @@
     oldTodo: 'distribua ou feche os cards antigos de A fazer',
   };
   function attentionItems() {
-    return (result?.attention || []).map((a) => ({ key: a.key, level: a.level, text: attentionText(a), agentId: a.agentId || null, cardId: a.cardId || null, hint: ATT_HINT[a.key] || '' }));
+    const base = (result?.attention || []).map((a) => ({ key: a.key, level: a.level, text: attentionText(a), agentId: a.agentId || null, cardId: a.cardId || null, hint: ATT_HINT[a.key] || '' }));
+    // Cards do lançamento que não estão andando vêm antes de tudo (o mesmo card sai da lista comum).
+    const names = new Map(officeAgents().map((a) => [a.id, a.name]));
+    const launch = officeCards()
+      .filter((c) => c.column !== 'done' && LAUNCH.test(c.title || '') && c.run?.state !== 'running' && !/^\s*\[(espera|pausad|aguard|bloquead)/i.test(c.title || ''))
+      .map((c) => {
+        const [st] = launchState(c);
+        const who = names.get(c.column) || (c.column === 'todo' ? 'sem dono' : c.column === 'me' ? 'com a dona' : '');
+        const hint = c.run?.state === 'review' ? 'confira, commit, push e Done' : c.column === 'todo' ? 'dê um dono agora' : c.column === 'me' ? 'resolva o que der sem a dona; peça só aprovação' : 'reenvie e acompanhe até terminar';
+        return { key: 'launch', level: 'high', text: `🚀 Lançamento: ${c.title.replace(/^\[[^\]]*\]\s*/, '').slice(0, 110)} (${who}; ${st})`, agentId: names.has(c.column) ? c.column : null, cardId: c.id, hint };
+      });
+    const ids = new Set(launch.map((x) => x.cardId));
+    return [...launch, ...base.filter((x) => !x.cardId || !ids.has(x.cardId))];
   }
   function attentionText(a) {
     const v = a.vars || {};
@@ -823,7 +835,9 @@
   }
 
   // Lançamento: os cards que a dona marcou como prioridade da abertura e como estão agora.
-  const LAUNCH = /prioridade (de )?lan[çc]amento|passo \d+\w? da (tabela|abertura)|trava a produ/i;
+  const LAUNCH = /prioridade (de |do )?lan[çc]amento|\[lan[çc]amento[^\]]*\]|pr[ée].?requisito (de |do |para o )?lan[çc]amento|passo \d+\w? da (tabela|abertura)|trava a produ/i;
+  // Nome do lançamento, quando a etiqueta tem um: "[Lançamento 1.6]" → "1.6".
+  const launchName = (t) => (String(t).match(/\[lan[çc]amento\s+([^\]]+)\]/i) || [])[1]?.trim() || '';
   function launchState(c) {
     if (c.column === 'done') return ['✔️ concluído', 'r-review', 9];
     if (c.run?.state === 'running') return [RUN.running, 'r-running', 5];
@@ -842,13 +856,15 @@
     const open = cards.filter((c) => c.column !== 'done').map((c) => ({ c, st: launchState(c) })).sort((a, b) => a.st[2] - b.st[2]);
     const done = cards.filter((c) => c.column === 'done');
     const stuck = open.filter((x) => x.st[2] <= 2).length;
-    const box = section('🚀 Lançamento', h('span', { class: 'count' }, `${done.length}/${cards.length} concluídos`));
+    const names2 = [...new Set(cards.filter((c) => c.column !== 'done').map((c) => launchName(c.title)).filter(Boolean))];
+    const box = section(`🚀 Lançamento${names2.length ? ` ${names2.join(', ')}` : ''}`, h('span', { class: 'count' }, `${done.length}/${cards.length} concluídos`));
     box.append(h('p', { class: 'hint' }, open.length ? (stuck ? `${stuck} parado(s) ou sem começar: a Central reenvia sozinha e cobra a coordenação.` : 'Tudo andando.') : 'Todos os cards do lançamento estão concluídos. 🎉'));
     if (open.length) box.append(h('ul', { class: 'mini-cards' }, ...open.map(({ c, st }) => h('li', {},
       h('span', { class: 'card-title', title: c.title }, c.title.replace(/^\[[^\]]*\]\s*/, '')),
       h('span', { class: 'hint' }, names.get(c.column) || (c.column === 'todo' ? 'A fazer' : c.column === 'me' ? 'Você' : '')),
       h('span', { class: `run ${st[1]}` }, st[0]),
       (c.run?.state === 'stopped' || (!c.run && names.has(c.column))) && Link.status() === 'on' ? btn('Entregar', () => startCard(c.id), 'small') : null))));
+    box.append(h('details', {}, h('summary', { class: 'hint' }, 'Como incluir cards no próximo lançamento'), h('p', { class: 'hint' }, `Diga à coordenação${coordinator() ? ` (${coordinator().name})` : ''} que a atividade é pré-requisito do lançamento. Ela põe [Prioridade lançamento] (ou [Lançamento 1.6], com o nome) no começo do título do card, e ele aparece aqui sozinho. O card continua na raia do agente que faz; aqui é só para você ver rápido. Os concluídos descem para "Concluídos".`)));
     if (done.length) box.append(h('details', {}, h('summary', { class: 'hint' }, `Concluídos (${done.length})`), h('ul', { class: 'mini-cards' }, ...done.slice(-15).reverse().map((c) => h('li', {}, h('span', { class: 'card-title', title: c.title }, c.title.replace(/^\[[^\]]*\]\s*/, '')))))));
     return box;
   }
@@ -1371,7 +1387,7 @@
       }
 
       // Parado esperando uma tecla, sem menu numerado (aviso, "Enter to continue", Bash sem opções): ⏎ e Esc à vista.
-      if (row.running && !d.menu?.options?.length && (Fallback.waitsKey(d.screen) || row.status === 'calling')) {
+      if (row.running && !d.menu?.options?.length && (Fallback.waitsKey(d.screen) || (row.status === 'calling' && row.attention !== 'reply'))) {
         kids.push(h('div', { class: 'menu-box' }, h('div', { class: 'menu-q' }, '✋ Esperando uma tecla na tela'), h('pre', { class: 'screen' }, Fallback.screenText(d.screen).split('\n').slice(-14).join('\n')), h('div', { class: 'menu-opts' }, btn('⏎ Continuar (Enter)', () => pressKey(row, 'enter'), 'primary'), btn('Esc', () => pressKey(row, 'esc')), btn('↑', () => pressKey(row, 'up')), btn('↓', () => pressKey(row, 'down')))));
       }
 
@@ -1528,7 +1544,7 @@
   // ---------- Riscos e melhorias ----------
   function coordinator() {
     const agents = officeAgents();
-    return agents.find((a) => a.id === config.coordinator) || agents.find((a) => /coorden|coordinat|lead|gerente|manager/i.test(a.profession)) || null;
+    return agents.find((a) => a.id === config.coordinator) || Team.pickCoordinator(agents) || null;
   }
 
   function toCardButton(title, details) {
@@ -2195,7 +2211,7 @@
   function autoBox() {
     const cfg = autoCfg();
     const box = section('🤖 Equipe no automático', h('span', { class: `status ${cfg.enabled ? 's-working' : 's-away'}` }, cfg.enabled ? 'ligado' : 'desligado'));
-    box.append(h('p', { class: 'hint' }, 'Você não precisa ser intermediária. A cada minuto a Central: liga a coordenação se ela estiver fora; entrega o próximo card da coluna a quem está livre (nunca os [espera], [pausado] ou bloqueados) e reenvia os que pararam; e cobra a Elisa, que é quem passa os cards (gente parada sem card, cards prontos para Done, perguntas que ela faria a você).'));
+    box.append(h('p', { class: 'hint' }, `Você não precisa ser intermediária. A cada minuto a Central: liga a coordenação se ela estiver fora; entrega o próximo card da coluna a quem está livre (nunca os [espera], [pausado] ou bloqueados) e reenvia os que pararam; e cobra a coordenação${coordinator() ? ` (${coordinator().name})` : ''}, que é quem passa os cards: "Atenção agora" até zerar, cards do lançamento, gente parada sem card, cards prontos para Done e perguntas que ela faria a você. A coordenação é quem você escolher em Metas e alertas, ou o agente com cargo de coordenação ou gestão.`));
     const enabled = h('input', { type: 'checkbox', checked: cfg.enabled || null });
     enabled.addEventListener('change', async () => {
       config = await window.central.setConfig({ auto: { ...cfg, enabled: enabled.checked } });

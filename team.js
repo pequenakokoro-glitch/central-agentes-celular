@@ -7,6 +7,18 @@
 const Team = (() => {
   const REPLY_MARK = '[Mini Office reply]';
 
+  // Quem faz o papel de coordenação, pelo cargo: coordenação primeiro, depois gestão, depois
+  // liderança. "Product Manager" ou "gerente de produto" não contam (são produto, não coordenação).
+  const COORD_RANK = [/coorden|coordinat/i, /\bgest(ão|ao|or|ora)\b|\bscrum|\bkanban|project manager|gerente de projeto|team ?lead|tech ?lead|\blíder|\blider|\blead\b/i, /\bgerente\b(?!.*produto)|\bmanager\b/i];
+  function pickCoordinator(agents) {
+    const list = (agents || []).filter((a) => !/produto|product/i.test(a.profession || '') || /coorden|coordinat/i.test(a.profession || ''));
+    for (const re of COORD_RANK) {
+      const hit = list.find((a) => re.test(a.profession || ''));
+      if (hit) return hit;
+    }
+    return null;
+  }
+
   function create({ api, files, getConfig, setConfig, attention = () => [] }) {
     const agents = () => files()?.agents || [];
     const byId = (id) => agents().find((a) => a.id === id) || null;
@@ -24,7 +36,7 @@ const Team = (() => {
       const chosen = getConfig().coordinator;
       if (chosen) return chosen === me.id;
       const same = agents().filter((a) => a.cwd === me.cwd);
-      const coord = same.find((a) => /coorden|coordinat|lead|gerente|manager/i.test(a.profession || ''));
+      const coord = pickCoordinator(same);
       return !!coord && coord.id === me.id;
     }
 
@@ -258,7 +270,7 @@ const Team = (() => {
     return { call, deliverReplies, tools: Object.keys(tools) };
   }
 
-  return { create, REPLY_MARK };
+  return { pickCoordinator, create, REPLY_MARK };
 })();
 
 if (typeof module !== 'undefined') module.exports = Team;

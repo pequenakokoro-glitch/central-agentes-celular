@@ -39,7 +39,7 @@
     }
     if (ready.length) {
       if (!coord || !coord.running) out.startCoordinator = true;
-      else if (coord.status !== 'idle') out.coordinatorBusy = true; // trabalhando ou esperando a dona: tenta depois
+      else if (!(coord.status === 'idle' || (coord.status === 'calling' && coord.attention === 'reply' && !coord.menu))) out.coordinatorBusy = true; // trabalhando, perguntando ou pedindo permissão à dona: tenta depois
       else {
         out.send = ready;
         for (const r of ready) sent[r.id] = r.since;

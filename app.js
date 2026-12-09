@@ -18,6 +18,43 @@
   const tokens = { today: new Map(), week: new Map(), at: 0 };
   const waitingSince = new Map();
   const relaySince = new Map(); // quem está esperando a dona (resposta nova ou pergunta) desde quando
+  // Som: as mesmas notas do Mini Office. Resposta nova (terminou): duas notas; pergunta ou permissão: três.
+  const lastAttention = new Map();
+  let soundReady = false;
+  let audioCtx = null;
+  function chime(kind = 'reply') {
+    if (config.sound === false) return;
+    try {
+      audioCtx ||= new AudioContext();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const notes = kind === 'reply' ? [784, 1047] : [880, 659, 880];
+      const t0 = audioCtx.currentTime;
+      notes.forEach((freq, i) => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        const at = t0 + i * 0.13;
+        gain.gain.setValueAtTime(0.0001, at);
+        gain.gain.exponentialRampToValueAtTime(0.12, at + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.45);
+        osc.connect(gain).connect(audioCtx.destination);
+        osc.start(at);
+        osc.stop(at + 0.5);
+      });
+    } catch {}
+  }
+  function soundChanges(list) {
+    let play = null;
+    for (const a of list) {
+      const now = a.running ? a.attention || null : null;
+      const before = lastAttention.get(a.id) || null;
+      if (soundReady && now && now !== before) play = play === 'urgent' || now !== 'reply' ? 'urgent' : 'reply';
+      lastAttention.set(a.id, now);
+    }
+    if (live) soundReady = true; // a primeira leitura ao vivo só anota, não toca
+    if (play) chime(play);
+  }
   let result = null;
   let tab = 'overview';
   let days = 7;
@@ -48,7 +85,7 @@
     if (m < 60) return `${m} min`;
     const hh = Math.floor(m / 60);
     if (hh < 48) return `${hh} h ${String(m % 60).padStart(2, '0')}`;
-    return `${Math.round(hh / 24)} dias`;
+    return `${hh.toLocaleString('pt-BR')} h`;
   }
   function tok(n) {
     if (!n) return '0';
@@ -136,7 +173,7 @@
     if (!l) return { status: live ? 'away' : 'unknown', running: false };
     if (!l.running) return { status: 'away', running: false, l };
     const key = l.activity?.key;
-    const calling = key === 'approval' || key === 'calling' || l.attention === 'approval' || l.attention === 'question' || l.menu;
+    const calling = key === 'approval' || key === 'calling' || l.attention === 'approval' || l.attention === 'question' || l.attention === 'reply' || l.menu;
     if (calling) return { status: 'calling', running: true, l };
     if ((!key || IDLE_KEYS.has(key)) && !l.background) return { status: 'idle', running: true, l };
     return { status: 'working', running: true, l };
@@ -175,6 +212,7 @@
       if (Relay.waits(a, relayCfg().approvals)) relaySince.has(a.id) || relaySince.set(a.id, now);
       else relaySince.delete(a.id);
     }
+    soundChanges(list);
     result = Metrics.compute({
       now,
       days,
@@ -185,6 +223,7 @@
       tokensWeek: tokens.week,
       accounts: files.usage,
       goals: config.goals || {},
+      coordinatorName: coordinator()?.name || null,
       waitingSince,
       live: Link.status() === 'on',
     });
@@ -309,7 +348,7 @@
     try {
       await checkFreeQuota();
       const byId = new Map((files?.agents || []).map((a) => [a.id, a]));
-      const agents = result.team.map((a) => ({ ...a, effort: byId.get(a.id)?.effort || '', command: byId.get(a.id)?.command || '', provider: liveAgent(a.id)?.provider || a.provider, model: liveAgent(a.id)?.model ?? a.model }));
+      const agents = result.team.map((a) => ({ ...a, status: a.status === 'calling' && a.attention === 'reply' ? 'idle' : a.status, effort: byId.get(a.id)?.effort || '', command: byId.get(a.id)?.command || '', provider: liveAgent(a.id)?.provider || a.provider, model: liveAgent(a.id)?.model ?? a.model }));
       const state = { ...(config.fallbackState || {}) };
       const moves = Fallback.decide({ agents, accounts: files.usage, state, config: fbCfg(), quotaHit }).filter((m) => Date.now() - (fbLastTry.get(m.id) || 0) > 2 * MIN);
       if (!moves.length) return;
@@ -389,6 +428,8 @@
         return `${v.name} pede sua aprovação`;
       case 'question':
         return `${v.name} fez uma pergunta e está esperando`;
+      case 'reply':
+        return `${v.name} terminou e respondeu: está esperando você`;
       case 'stuck':
         return `${v.name} parece travado`;
       case 'prFailing':
@@ -447,7 +488,9 @@
       case 'tokenHeavy':
         return { title: `${v.name} gasta ${tok(v.tokens)} tokens por card, ${v.factor}x a mediana do time`, fix: 'Revise as instruções (contexto demais?), use um modelo menor para tarefas simples ou quebre os cards.' };
       case 'slowLead':
-        return { title: `Cards de ${v.name} levam ${dur(v.lead)} (time: ${dur(v.team)})`, fix: 'Veja se os cards dele são maiores ou se esperam revisão/outra pessoa. Quebre em partes menores.' };
+        return (v.people || []).length > 1
+          ? { title: `Cards demoram mais com ${v.people.map((p) => `${p.name} (${dur(p.lead)})`).join(', ')}; mediana do time: ${dur(v.team)}`, fix: 'Veja se esses cards são maiores ou se esperam revisão ou outra pessoa. Quebre em partes menores.' }
+          : { title: `Cards de ${v.name} levam ${dur(v.lead)} (time: ${dur(v.team)})`, fix: 'Veja se os cards são maiores ou se esperam revisão ou outra pessoa. Quebre em partes menores.' };
       case 'imbalance':
         return { title: `${v.name} concluiu ${v.n} cards; a mediana do time é ${v.median}`, fix: 'Carga desigual. Passe parte do tipo de tarefa dele para quem tem menos.' };
       case 'rework':
@@ -518,7 +561,7 @@
     if (!files) return view.append(h('p', { class: 'empty' }, 'Lendo os dados do Mini Office…'));
     if (!files.exists) return view.append(noData());
     if (!officeCwd) return view.append(h('p', { class: 'empty' }, window.CENTRAL_PHONE ? 'Conectando ao seu PC… (a Central precisa estar aberta lá)' : 'Nenhum escritório no Mini Office ainda.'));
-    ({ overview, agents: agentsView, board, improve, goals: goalsView })[tab]?.(view);
+    ({ overview, agents: agentsView, board, deliveries: deliveriesView, improve, goals: goalsView })[tab]?.(view);
     view.scrollTop = scroll;
     if (drawerId) paintDrawer();
   }
@@ -732,7 +775,7 @@
     for (const a of result.team) groups[a.status].push(a);
     for (const key of ['calling', 'working', 'idle', 'away', 'unknown']) {
       if (!groups[key].length) continue;
-      box.append(h('div', { class: 'team-line' }, h('span', { class: `status s-${key}` }, `${STATUS[key]} · ${groups[key].length}`), h('span', { class: 'names' }, ...groups[key].map((a) => btn(a.name, () => openDrawer(a.id), 'chip')))));
+      box.append(h('div', { class: 'team-line' }, h('span', { class: `status s-${key}` }, `${STATUS[key]} · ${groups[key].length}`), h('span', { class: 'names' }, ...groups[key].map((a) => h('button', { type: 'button', class: 'chip', onclick: () => openDrawer(a.id) }, face(a.id, 'xs'), a.name)))));
     }
     const reserve = Object.entries(config.fallbackState || {});
     if (reserve.length) {
@@ -799,12 +842,13 @@
       if (!r.running) actions.append(btn('▶ Ligar', () => act(`/api/agents/${r.id}/start`, {}, `${r.name} está entrando.`), 'small', 'Começa uma conversa nova'));
       if (r.nextCard && !r.runningCard) actions.append(btn('⏭ Próximo card', () => startCard(r.nextCard.id), 'small', r.nextCard.title));
       actions.append(btn('✉', () => openDrawer(r.id, true), 'small', 'Mandar recado'));
+      actions.append(btn('✏️', () => openEditor(r.id), 'small', 'Editar informações (passa para o lado para os outros)'));
       if (r.running) actions.append(btn('⏹', () => stopAgent(r), 'small', 'Encerrar o turno (fecha a sessão; o agente continua na lista)'));
       if (!on) for (const b of actions.querySelectorAll('button')) (b.disabled = true), (b.title = errText('offline'));
       const tr = h(
         'tr',
         { class: `s-${r.status}`, ondblclick: () => openDrawer(r.id) },
-        h('td', {}, btn(r.name, () => openDrawer(r.id), 'agent-name'), h('div', { class: 'role' }, r.profession || 'sem cargo'), r.doing ? h('div', { class: 'doing', title: r.doing }, r.doing) : null),
+        h('td', {}, h('div', { class: 'who' }, face(r.id, 'md'), h('div', {}, btn(r.name, () => openDrawer(r.id), 'agent-name'), h('div', { class: 'role' }, r.profession || 'sem cargo'), r.doing ? h('div', { class: 'doing', title: r.doing }, r.doing) : null))),
         h('td', {}, h('span', { class: `status s-${r.status}` }, STATUS[r.status]), r.status === 'calling' && waitingSince.get(r.id) ? h('div', { class: 'role' }, ago(Date.now() - waitingSince.get(r.id))) : null),
         h('td', { class: 'n' }, num(r.open)),
         h('td', { class: 'n' }, num(r.done), r.donePrev ? h('div', { class: 'role' }, `antes: ${r.donePrev}`) : null),
@@ -866,7 +910,7 @@
     const on = Link.status() === 'on';
     const d = drawerData;
     const kids = [
-      h('div', { class: 'drawer-head' }, h('div', {}, h('h2', {}, row.name), h('div', { class: 'role' }, `${row.profession || 'sem cargo'} · ${row.provider || ''} ${row.model || ''}`)), h('span', { class: `status s-${row.status}` }, STATUS[row.status]), btn('×', closeDrawer, 'close', 'Fechar')),
+      h('div', { class: 'drawer-head' }, face(row.id, 'lg'), h('div', {}, h('h2', {}, row.name), h('div', { class: 'role' }, `${row.profession || 'sem cargo'} · ${row.provider || ''} ${row.model || ''}`)), h('span', { class: `status s-${row.status}` }, STATUS[row.status]), btn('×', closeDrawer, 'close', 'Fechar')),
     ];
     if (!on) kids.push(h('p', { class: 'hint' }, errText('offline')));
     else if (!d) kids.push(h('p', { class: 'hint' }, 'Carregando…'));
@@ -907,6 +951,7 @@
       if (!row.running) controls.append(btn('▶ Ligar (conversa nova)', () => act(`/api/agents/${row.id}/start`, {}, 'Entrando.'), 'small'));
       if (!row.running && d.canResume) controls.append(btn('↺ Continuar a última sessão', () => act(`/api/agents/${row.id}/start`, { resume: true }, 'Voltando à última sessão.'), 'small'));
       if (row.running) controls.append(btn('⏹ Encerrar turno', () => stopAgent(row), 'small'));
+      controls.append(btn('✏️ Editar informações', () => openEditor(row.id), 'small'));
       controls.append(btn('↻ Atualizar', () => openDrawer(row.id), 'small'));
       kids.push(controls);
       const theirs = officeCards().filter((c) => c.column === row.id);
@@ -1051,9 +1096,11 @@
       form.append(h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, g.label), h('span', { class: 'goal-input' }, input, h('span', { class: 'unit' }, g.unit)), h('span', { class: `goal-now ${cur ? (cur.ok ? 'ok' : 'bad') : ''}` }, cur ? `agora: ${fmtGoal(cur, cur.value)} ${cur.ok ? '✓' : '!'}` : '')));
     }
     const notify = h('input', { type: 'checkbox', id: 'g-notify', checked: config.notify !== false || null });
+    const sound = h('input', { type: 'checkbox', id: 'g-sound', checked: config.sound !== false || null });
     const coord = h('select', { id: 'g-coord' }, h('option', { value: '' }, 'Automático (cargo com "coordena…")'), ...officeAgents().map((a) => h('option', { value: a.id, selected: a.id === config.coordinator || null }, a.name)));
     form.append(
       h('label', { class: 'check' }, notify, ' Avisar com notificação do sistema quando a janela estiver em segundo plano (pedidos de aprovação, riscos altos e metas fora)'),
+      h('label', { class: 'check' }, sound, ' Tocar os sons do Mini Office (terminou, pergunta ou pedido de permissão)', ' ', btn('▶ Ouvir', () => { chime('reply'); setTimeout(() => chime('urgent'), 700); }, 'small')),
       h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Quem recebe os cards de melhoria'), coord, h('span', {})),
       h('div', { class: 'say-row' }, h('span', {}), h('button', { type: 'submit', class: 'primary' }, 'Salvar')),
     );
@@ -1064,7 +1111,7 @@
         const v = form.elements[key].value.trim();
         if (v !== '') next[key] = Number(v);
       }
-      config = await window.central.setConfig({ goals: next, notify: notify.checked, coordinator: coord.value || null });
+      config = await window.central.setConfig({ goals: next, notify: notify.checked, sound: sound.checked, coordinator: coord.value || null });
       document.activeElement?.blur();
       toast('Metas salvas.');
       render();
@@ -1143,6 +1190,317 @@
     delete state[id];
     config = await window.central.setConfig({ fallbackState: state });
     render();
+  }
+
+  // ---------- Imagens dos agentes ----------
+  function face(agentOrId, size = 'sm') {
+    const a = typeof agentOrId === 'string' ? (files?.agents || []).find((x) => x.id === agentOrId) : agentOrId;
+    const src = a?.appearance ? Avatars.url(a.appearance) : null;
+    if (src) return h('img', { class: `face face-${size}`, src, alt: '' });
+    return h('span', { class: `face face-${size} face-letter`, 'aria-hidden': 'true' }, (a?.name || '?').slice(0, 1).toUpperCase());
+  }
+
+  // ---------- Editar agentes (passa para o lado sem sair da tela) ----------
+  const PROVIDERS = [['claude', 'Claude'], ['codex', 'Codex'], ['custom', 'Outra CLI (IA gratuita)']];
+  const EFFORTS = [['', 'padrão'], ['low', 'baixo'], ['medium', 'médio'], ['high', 'alto'], ['xhigh', 'muito alto'], ['max', 'máximo']];
+  const editor = { id: null, profile: null, dirty: false, busy: false, pending: null };
+  let editorEl = null;
+
+  function editList() {
+    return officeAgents();
+  }
+
+  async function openEditor(id) {
+    if (!editorEl) {
+      editorEl = h('div', { class: 'editor-wrap hidden', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Editar agente' });
+      document.body.append(editorEl);
+      let x0 = null;
+      let y0 = null;
+      editorEl.addEventListener('touchstart', (e) => {
+        if (e.target.closest('textarea, input, select')) return (x0 = null);
+        x0 = e.touches[0].clientX;
+        y0 = e.touches[0].clientY;
+      }, { passive: true });
+      editorEl.addEventListener('touchend', (e) => {
+        if (x0 === null) return;
+        const dx = e.changedTouches[0].clientX - x0;
+        const dy = e.changedTouches[0].clientY - y0;
+        x0 = null;
+        if (Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.5) stepEditor(dx < 0 ? 1 : -1);
+      });
+      document.addEventListener('keydown', (e) => {
+        if (!editor.id) return;
+        if (e.key === 'Escape') closeEditor();
+        else if (e.altKey && e.key === 'ArrowRight') stepEditor(1);
+        else if (e.altKey && e.key === 'ArrowLeft') stepEditor(-1);
+        else if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+          e.preventDefault();
+          saveEditor();
+        }
+      });
+    }
+    editor.id = id;
+    editor.profile = null;
+    editor.dirty = false;
+    editor.pending = null;
+    editorEl.classList.remove('hidden');
+    paintEditor();
+    const r = await Link.api(`/api/agents/${id}/profile`);
+    if (editor.id !== id) return;
+    editor.profile = r.error ? { error: r.error } : r;
+    paintEditor();
+  }
+
+  function closeEditor() {
+    if (editor.dirty && !confirm('Fechar sem salvar as mudanças?')) return;
+    editor.id = null;
+    editorEl?.classList.add('hidden');
+  }
+
+  function goEditor(id) {
+    if (!id || id === editor.id) return;
+    if (editor.dirty) {
+      editor.pending = id;
+      return paintEditor();
+    }
+    openEditor(id);
+  }
+
+  function stepEditor(dir) {
+    const list = editList();
+    const i = list.findIndex((a) => a.id === editor.id);
+    if (i < 0 || !list.length) return;
+    goEditor(list[(i + dir + list.length) % list.length].id);
+  }
+
+  function readForm() {
+    const f = editorEl.querySelector('form');
+    if (!f) return null;
+    const v = (name) => f.elements[name]?.value ?? '';
+    return { name: v('name').trim(), profession: v('profession').trim(), instructions: v('instructions'), provider: v('provider'), model: v('model').trim(), effort: v('effort'), command: v('command').trim() };
+  }
+
+  async function saveEditor() {
+    if (!editor.id || !editor.profile || editor.profile.error || editor.busy) return false;
+    const fields = readForm();
+    if (!fields.name) return toast('O nome não pode ficar vazio.', true), false;
+    const row = result?.team.find((a) => a.id === editor.id);
+    if (row?.status === 'working' && !confirm(`${fields.name} está trabalhando agora. No Mini Office, salvar nome, cargo, instruções, ferramenta, modelo ou comando reinicia o agente e corta o que ele está fazendo. Salvar mesmo assim?`)) return false;
+    editor.busy = true;
+    paintEditor();
+    const body = { ...editor.profile, ...fields, appearance: editor.profile.appearance || undefined };
+    delete body.parked;
+    delete body.office;
+    delete body.cwd;
+    const r = await Link.api(`/api/agents/${editor.id}/profile`, body);
+    editor.busy = false;
+    if (r.error) {
+      toast(errText(r.error), true);
+      paintEditor();
+      return false;
+    }
+    editor.profile = { ...editor.profile, ...fields };
+    editor.dirty = false;
+    toast(r.restarted ? `${fields.name} salvo e reiniciado com as informações novas.` : `${fields.name} salvo.`);
+    setTimeout(async () => {
+      await readFiles();
+      refreshLive();
+    }, 700);
+    paintEditor();
+    return true;
+  }
+
+  function paintEditor() {
+    if (!editorEl || !editor.id) return;
+    const list = editList();
+    const i = list.findIndex((a) => a.id === editor.id);
+    const a = list[i] || (files?.agents || []).find((x) => x.id === editor.id) || { id: editor.id, name: '…' };
+    const on = Link.status() === 'on';
+    const pick = h('select', { class: 'editor-pick', 'aria-label': 'Escolher agente', onchange: (e) => goEditor(e.target.value) }, ...list.map((x) => h('option', { value: x.id, selected: x.id === editor.id || null }, `${x.name}${x.profession ? ` · ${x.profession}` : ''}`)));
+    const head = h(
+      'div',
+      { class: 'editor-head' },
+      btn('‹', () => stepEditor(-1), 'nav', 'Agente anterior (Alt+←)'),
+      face(a, 'lg'),
+      h('div', { class: 'editor-who' }, pick, h('div', { class: 'role' }, i >= 0 ? `${i + 1} de ${list.length} · deslize para o lado ou use Alt+← →` : '')),
+      btn('›', () => stepEditor(1), 'nav', 'Próximo agente (Alt+→)'),
+      btn('×', closeEditor, 'close', 'Fechar (Esc)'),
+    );
+    // A tira com todos: toque para pular direto.
+    const strip = h('div', { class: 'editor-strip' }, ...list.map((x) => h('button', { type: 'button', class: `strip-item${x.id === editor.id ? ' on' : ''}`, title: x.name, onclick: () => goEditor(x.id) }, face(x, 'sm'), h('span', {}, x.name))));
+    const kids = [head, strip];
+    if (editor.pending) {
+      const next = list.find((x) => x.id === editor.pending);
+      kids.push(
+        h('div', { class: 'editor-pending' },
+          h('span', {}, `Você mudou ${editor.profile?.name || a.name}. Antes de ir para ${next?.name || 'o próximo'}:`),
+          btn('Salvar e ir', async () => {
+            const target = editor.pending;
+            if (await saveEditor()) openEditor(target);
+          }, 'small primary'),
+          btn('Descartar e ir', () => {
+            const target = editor.pending;
+            editor.dirty = false;
+            openEditor(target);
+          }, 'small'),
+          btn('Ficar', () => {
+            editor.pending = null;
+            paintEditor();
+          }, 'small')),
+      );
+    }
+    const p = editor.profile;
+    if (!on) kids.push(h('p', { class: 'hint' }, errText('offline')));
+    else if (!p) kids.push(h('p', { class: 'hint' }, 'Carregando…'));
+    else if (p.error) kids.push(h('p', { class: 'hint' }, errText(p.error)));
+    else {
+      const form = h('form', { class: 'editor-form', onsubmit: (e) => (e.preventDefault(), saveEditor()) });
+      const field = (label, input, hint) => h('label', { class: 'editor-field' }, h('span', { class: 'goal-name' }, label), input, hint ? h('span', { class: 'hint' }, hint) : null);
+      const provider = h('select', { name: 'provider' }, ...PROVIDERS.map(([v, t]) => h('option', { value: v, selected: (p.provider || 'claude') === v || null }, t)));
+      const command = h('input', { name: 'command', type: 'text', value: p.command || '', placeholder: 'vazio = comando padrão do Mini Office' });
+      const cmdField = field('Comando da Outra CLI', command, 'Use {model}, {effort} e {persona_file}.');
+      const syncCmd = () => (cmdField.style.display = provider.value === 'custom' ? '' : 'none');
+      provider.addEventListener('change', syncCmd);
+      syncCmd();
+      const ta = h('textarea', { name: 'instructions', rows: 14, maxlength: '20000' });
+      ta.value = p.instructions || '';
+      form.append(
+        h('div', { class: 'editor-row' },
+          field('Nome', h('input', { name: 'name', type: 'text', value: p.name || '', maxlength: '80', required: true })),
+          field('Cargo', h('input', { name: 'profession', type: 'text', value: p.profession || '', maxlength: '120' }))),
+        h('div', { class: 'editor-row three' },
+          field('Ferramenta', provider),
+          field('Modelo', h('input', { name: 'model', type: 'text', value: p.model || '', list: 'editor-models', placeholder: 'padrão' })),
+          field('Esforço', h('select', { name: 'effort' }, ...EFFORTS.map(([v, t]) => h('option', { value: v, selected: (p.effort || '') === v || null }, t))))),
+        cmdField,
+        field('Instruções', ta, `${(p.instructions || '').length.toLocaleString('pt-BR')} de 20.000 caracteres`),
+        h('datalist', { id: 'editor-models' }, ...['opus', 'sonnet', 'haiku', 'fable'].map((m) => h('option', { value: m }))),
+        h('div', { class: 'say-row' },
+          h('span', { class: 'hint' }, p.office ? `Escritório: ${p.office}. A aparência se muda no Mini Office.` : 'A aparência se muda no Mini Office.'),
+          h('button', { type: 'submit', class: 'primary', disabled: editor.busy || null }, editor.busy ? 'Salvando…' : editor.dirty ? 'Salvar (Ctrl+S)' : 'Salvo')),
+      );
+      form.addEventListener('input', (e) => {
+        if (e.target === ta) ta.closest('.editor-field').querySelector('.hint').textContent = `${ta.value.length.toLocaleString('pt-BR')} de 20.000 caracteres`;
+        if (!editor.dirty) {
+          editor.dirty = true;
+          const b = form.querySelector('button[type=submit]');
+          if (b) b.textContent = 'Salvar (Ctrl+S)';
+        }
+      });
+      kids.push(form);
+    }
+    // Mantém o que estava sendo digitado quando a tela é repintada (só repinta fora da digitação).
+    const keep = editor.dirty ? readForm() : null;
+    editorEl.replaceChildren(h('div', { class: 'editor' }, ...kids));
+    if (keep) {
+      const f = editorEl.querySelector('form');
+      if (f) for (const [k, v] of Object.entries(keep)) if (f.elements[k]) f.elements[k].value = v;
+    }
+    editorEl.querySelector('.strip-item.on')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+  }
+
+  // ---------- Entregas ----------
+  // O que os agentes entregaram e em que etapa está: sem commit, commit, main, push, site, teste fechado.
+  const dlv = { cwd: null, data: null, at: 0, loading: false };
+  async function loadDeliveries(force = false) {
+    if (!window.central.deliveries || dlv.loading) return;
+    if (!force && dlv.cwd === officeCwd && Date.now() - dlv.at < 90000) return;
+    dlv.loading = true;
+    try {
+      const r = await window.central.deliveries(officeCwd, force);
+      dlv.cwd = officeCwd;
+      dlv.data = r;
+      dlv.at = Date.now();
+    } finally {
+      dlv.loading = false;
+    }
+    if (tab === 'deliveries') render();
+  }
+
+  function stageChips(st, d) {
+    // st: { main, pushed, site, tracks: { internal, alpha, production } }
+    const chip = (ok, label, title) => h('span', { class: `stage ${ok === true ? 'ok' : ok === false ? 'no' : 'unk'}`, title }, `${ok === true ? '✓' : ok === false ? '·' : '?'} ${label}`);
+    const tracks = st.tracks || {};
+    const has = (t) => (d?.play?.uploads || []).some((u) => u.track === t && u.known);
+    return h('span', { class: 'stages' },
+      chip(st.main, 'main', st.main ? 'Está na main' : 'Ainda não está na main'),
+      chip(st.pushed, 'push', st.pushed === null ? 'Não deu para conferir o GitHub' : st.pushed ? 'Já está no GitHub' : 'Commit feito no PC, falta o push'),
+      chip(st.site, 'site', st.site === null ? 'Sem informação do site (gh)' : st.site ? 'Publicado no site' : 'Ainda não publicado no site'),
+      has('internal') ? chip(!!tracks.internal, 'teste interno', tracks.internal ? `versionCode ${tracks.internal.versionCode}` : 'Ainda não foi para o teste interno') : null,
+      chip(has('alpha') ? !!tracks.alpha : d?.play ? false : null, 'teste fechado', tracks.alpha ? `versionCode ${tracks.alpha.versionCode}` : d?.play ? 'Ainda não foi para o teste fechado' : 'Sem informação da Play (gh)'),
+      has('production') ? chip(!!tracks.production, 'produção', tracks.production ? `versionCode ${tracks.production.versionCode}` : 'Ainda não está na produção') : null,
+    );
+  }
+
+  function deliveriesView(view) {
+    loadDeliveries();
+    const d = dlv.cwd === officeCwd ? dlv.data : null;
+    const head = section('📦 Entregas', h('span', { class: 'row-actions' }, h('span', { class: 'hint' }, dlv.at && dlv.cwd === officeCwd ? `conferido ${ago(Date.now() - dlv.at)}` : ''), btn(dlv.loading ? 'Conferindo…' : '↻ Conferir agora', () => loadDeliveries(true).then(render), 'small')));
+    if (!window.central.deliveries) return view.append(head, h('p', { class: 'hint' }, 'Disponível na Central do PC.'));
+    if (!d) return view.append(head, h('p', { class: 'hint' }, 'Conferindo o git e o GitHub…'));
+    if (d.error) return view.append(head, h('p', { class: 'hint' }, errText(d.error)));
+    if (!d.git) return view.append(head, h('p', { class: 'hint' }, 'A pasta deste escritório não é um repositório git.'));
+    const names = new Map((files?.agents || []).map((a) => [a.id, a.name]));
+    const T = d.trackNames || {};
+    // Resumo das etapas.
+    const noCommit = d.worktrees.filter((w) => w.changed);
+    const notMain = d.worktrees.filter((w) => !w.main && w.ahead);
+    const alpha = (d.play?.tracks || []).find((t) => t.track === 'alpha');
+    const prod = (d.play?.tracks || []).find((t) => t.track === 'production');
+    const lastAlpha = (d.play?.uploads || []).find((u) => u.track === 'alpha');
+    const tiles = h('div', { class: 'tiles' },
+      tile('Sem commit', noCommit.length, noCommit.length ? noCommit.map((w) => names.get(w.agentId) || w.branch || 'pasta principal').join(', ') : 'nenhuma pasta com mudança solta'),
+      tile('Em ramo, fora da main', notMain.length, notMain.length ? notMain.map((w) => `${w.branch} (${w.ahead})`).join(', ') : 'nada esperando entrar'),
+      tile('Commit sem push', d.origin?.known ? d.ahead : '?', d.origin?.known ? (d.ahead ? `${d.ahead} commit(s) na ${d.main} do PC que não estão no GitHub` : 'tudo no GitHub') : 'não deu para conferir o GitHub'),
+      tile('Site', d.site?.lastOkAt ? ago(Date.now() - new Date(d.site.lastOkAt).getTime()) : '—', d.site ? (d.site.runs?.[0]?.running ? 'publicando agora…' : 'última publicação no ar') : 'precisa do gh logado no PC'),
+      tile('Teste fechado', alpha ? alpha.name : lastAlpha ? `vc ${lastAlpha.versionCode}` : '—', alpha ? `versionCode ${alpha.versionCodes.join(',')} · ${alpha.status}` : d.play ? (lastAlpha ? `enviado ${ago(Date.now() - new Date(lastAlpha.at).getTime())}` : 'nenhum envio encontrado') : 'precisa do gh logado no PC'),
+      tile('Produção', prod ? prod.name : '—', prod ? `versionCode ${prod.versionCodes.join(',')} · ${prod.status}` : d.play ? 'nenhuma versão lida' : ''),
+    );
+    head.append(tiles);
+    view.append(head);
+
+    const grid = h('div', { class: 'col' });
+    // O que acabou de ser entregue.
+    const box = section('🆕 Acabou de ser entregue', h('span', { class: 'hint' }, 'cards em revisar ou concluídos nos últimos 14 dias; o commit é achado pelo id do card na mensagem'));
+    if (!d.deliveries.length) box.append(h('p', { class: 'hint' }, 'Nenhum card entregue nos últimos 14 dias.'));
+    else {
+      const list = h('ul', { class: 'dlv-list' });
+      for (const x of d.deliveries.slice(0, 40)) {
+        let where;
+        if (x.commit) where = h('div', { class: 'dlv-where' }, h('code', { title: x.commit.subject }, x.commit.sha.slice(0, 7)), ' ', stageChips(x.commit, d));
+        else if (x.branch) where = h('div', { class: 'dlv-where' }, h('span', { class: 'stage no' }, x.branch.changed ? `entregue sem commit · ${x.branch.changed} arquivo(s) em ${x.branch.branch}` : x.branch.ahead ? `${x.branch.ahead} commit(s) em ${x.branch.branch}, fora da main` : `ramo ${x.branch.branch}`));
+        else where = h('div', { class: 'dlv-where' }, h('span', { class: 'stage unk', title: 'Nenhum commit recente cita este card. Pode ser um card sem código (revisão, documento) ou um commit sem o id.' }, 'sem commit ligado'));
+        list.append(h('li', {}, face(x.agentId, 'sm'), h('div', { class: 'dlv-main' }, h('div', { class: 'card-title', title: x.title }, x.title), h('div', { class: 'role' }, `${names.get(x.agentId) || '—'} · ${x.state === 'done' ? 'concluído' : 'esperando revisão'}${x.at ? ` · ${ago(Date.now() - new Date(x.at).getTime())}` : ''}`), where)));
+      }
+      box.append(list);
+    }
+    grid.append(box);
+
+    // Ramos dos agentes.
+    if (d.worktrees.length) {
+      const wb = section('🌿 Trabalho nos ramos', h('span', { class: 'hint' }, 'pastas de trabalho (worktrees) com mudança sem commit ou commits fora da main'));
+      wb.append(h('ul', { class: 'dlv-list' }, ...d.worktrees.map((w) => h('li', {}, w.agentId ? face(w.agentId, 'sm') : h('span', { class: 'face face-sm face-letter' }, '⎇'), h('div', { class: 'dlv-main' },
+        h('div', { class: 'card-title' }, `${w.agentId ? names.get(w.agentId) + ' · ' : ''}${w.branch || '(sem ramo)'}${w.main ? ' (pasta principal)' : ''}`),
+        h('div', { class: 'role' }, [w.changed ? `${w.changed} arquivo(s) sem commit` : null, w.ahead ? `${w.ahead} commit(s) fora da ${d.main}` : null, w.last ? `último: ${w.last.subject} (${ago(Date.now() - new Date(w.last.at).getTime())})` : null].filter(Boolean).join(' · ')),
+        w.files.length ? h('div', { class: 'hint mono' }, w.files.join('  ')) : null)))));
+      grid.append(wb);
+    }
+
+    // Commits recentes da main.
+    const cb = section(`🧾 Commits na ${d.main}`, h('span', { class: 'hint' }, 'últimos 14 dias'));
+    if (!d.commits.length) cb.append(h('p', { class: 'hint' }, 'Nenhum commit nos últimos 14 dias.'));
+    else cb.append(h('ul', { class: 'dlv-list' }, ...d.commits.slice(0, 30).map((c) => h('li', {}, h('div', { class: 'dlv-main' }, h('div', { class: 'card-title', title: c.subject }, h('code', {}, c.sha.slice(0, 7)), ' ', c.subject), h('div', { class: 'role' }, `${c.author} · ${ago(Date.now() - new Date(c.at).getTime())}`), c.main !== undefined ? stageChips(c, d) : null)))));
+    grid.append(cb);
+
+    if (d.play) {
+      const pb = section('▶️ Play', d.play.running ? h('span', { class: 'status s-working' }, 'execução em andamento') : null);
+      if (d.play.lastFailure) pb.append(h('p', { class: 'hint bad' }, `A última execução da Play no GitHub falhou (${ago(Date.now() - new Date(d.play.lastFailure.at).getTime())}). Enquanto a Play recusar o acesso, o estado das trilhas não aparece aqui.`), btn('Abrir no GitHub', () => window.central.openExternal(d.play.lastFailure.url), 'small'));
+      if (d.play.tracks.length) pb.append(h('ul', { class: 'mini-cards' }, ...d.play.tracks.map((t) => h('li', {}, h('span', { class: 'card-title' }, `${T[t.track] || t.track}: ${t.name}`), h('span', { class: 'hint' }, `versionCode ${t.versionCodes.join(',')} · ${t.status}`)))));
+      else pb.append(h('p', { class: 'hint' }, 'Ainda não li o estado das trilhas (aparece depois de uma execução "estado" ou "pacote" no GitHub).'));
+      if (d.play.uploads.length) pb.append(h('h3', {}, 'Últimos envios'), h('ul', { class: 'mini-cards' }, ...d.play.uploads.slice(0, 6).map((u) => h('li', {}, h('span', { class: 'card-title' }, `${T[u.track] || u.track} · versionCode ${u.versionCode} · ramo ${u.branch}`), h('span', { class: 'hint' }, ago(Date.now() - new Date(u.at).getTime()))))));
+      grid.append(pb);
+    }
+    view.append(grid);
   }
 
   // ---------- Encaminhar para a coordenação ----------
@@ -1340,8 +1698,10 @@
   window.central.onBridge?.((payload) => (Link.status() === 'on' ? teamTools.call(payload) : Promise.resolve({ error: errText('offline') })));
   window.central.paths?.().then((p) => (paths = p));
 
+  Avatars.onReady(() => (render(), paintEditor()));
   Link.on('status', (s) => {
     if (s === 'on') {
+      Avatars.load((p, b) => Link.api(p, b)).catch(() => {});
       refreshLive();
       refreshTokens(true);
     } else render();

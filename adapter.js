@@ -84,6 +84,7 @@
     openExternal: async (url) => window.open(url, '_blank', 'noopener'),
     copy: async (text) => navigator.clipboard?.writeText(text),
     which: async () => null,
+    deliveries: async (cwd, force) => raw.api('/deliveries', { cwd, force: !!force }),
     onChanged: (fn) => (changed = fn),
   };
 

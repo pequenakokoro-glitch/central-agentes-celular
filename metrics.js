@@ -108,7 +108,7 @@ const Metrics = (() => {
     const spanDays = Math.max(1, (r.to - r.from) / DAY);
     const tokensTodayTotal = [...tokensToday.values()].reduce((n, v) => n + (v || 0), 0);
     const tokensWeekTotal = [...tokensWeek.values()].reduce((n, v) => n + (v || 0), 0);
-    const waiting = team.filter((a) => a.running && (a.attention === 'approval' || a.attention === 'question'));
+    const waiting = team.filter((a) => a.running && (a.attention === 'approval' || a.attention === 'question' || a.attention === 'reply'));
 
     const kpis = {
       done: doneNow.length,
@@ -177,6 +177,7 @@ const Metrics = (() => {
       if (!a.running) continue;
       if (a.attention === 'approval') push(attention, { level: 'high', key: 'approval', vars: { name: a.name }, agentId: a.id, action: 'approve' });
       else if (a.attention === 'question') push(attention, { level: 'high', key: 'question', vars: { name: a.name }, agentId: a.id, action: 'open' });
+      else if (a.attention === 'reply') push(attention, { level: 'medium', key: 'reply', vars: { name: a.name }, agentId: a.id, action: 'open' });
       if (a.stuck) push(attention, { level: 'high', key: 'stuck', vars: { name: a.name }, agentId: a.id, action: 'open' });
     }
     for (const pr of prs) if (pr.checks === 'failing') push(attention, { level: 'high', key: 'prFailing', vars: { n: pr.number, title: pr.title }, url: pr.url, action: 'link' });
@@ -234,7 +235,8 @@ const Metrics = (() => {
     const byFrom = new Map();
     for (const c of recent) if (c.from) byFrom.set(c.from, (byFrom.get(c.from) || 0) + 1);
     const [topFrom, topFromN] = [...byFrom].sort((a, b) => b[1] - a[1])[0] || [];
-    if (topFrom && recent.length >= L.coordinatorMin && topFromN >= recent.length * L.coordinatorShare) {
+    // Quem coordena criar a maior parte dos cards é o trabalho dela, não risco.
+    if (topFrom && topFrom !== input.coordinatorName && recent.length >= L.coordinatorMin && topFromN >= recent.length * L.coordinatorShare) {
       risks.push({ level: 'low', key: 'coordinator', vars: { name: topFrom, share: Math.round(pct(topFromN, recent.length) * 100) } });
     }
     const stale = todo.filter((c) => now - time(c.createdAt) >= L.staleTodoDays * DAY);
@@ -261,11 +263,9 @@ const Metrics = (() => {
     }
     const leads = rows.filter((x) => x.leadMs && x.done >= 2);
     const leadMedian = median(leads.map((x) => x.leadMs));
-    for (const x of leads) {
-      if (leads.length >= 3 && x.leadMs >= leadMedian * L.outlierFactor && x.leadMs >= HOUR) {
-        insights.push({ key: 'slowLead', vars: { name: x.name, lead: x.leadMs, team: leadMedian }, agentId: x.id });
-      }
-    }
+    // Uma sugestão só, com todos os lentos (antes era uma por agente e enchia a lista).
+    const slow = leads.length >= 3 ? leads.filter((x) => x.leadMs >= leadMedian * L.outlierFactor && x.leadMs >= HOUR).sort((a, b) => b.leadMs - a.leadMs) : [];
+    if (slow.length) insights.push({ key: 'slowLead', vars: { people: slow.map((x) => ({ name: x.name, lead: x.leadMs })), name: slow[0].name, lead: slow[0].leadMs, team: leadMedian }, agentId: slow.length === 1 ? slow[0].id : undefined });
     const loads = rows.filter((x) => x.done > 0).map((x) => x.done);
     if (loads.length >= 4) {
       const top = Math.max(...loads);

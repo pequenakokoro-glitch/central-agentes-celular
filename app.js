@@ -18,6 +18,9 @@
   const LIVE_STALE = 70 * 1000;
   const BUSY_SCREEN = /esc to interrupt|\bWorking \(\d/i;
   const screenBusy = new Map(); // agente -> quando a tela mostrou que ele está trabalhando
+  const screenSig = new Map(); // agente -> {sig, at}: tela sem os números, para ver se está andando
+  const unstuckAt = new Map();
+  const STUCK_MS = 15 * 60000;
   const liveFresh = () => !!live && Link.status() === 'on' && Date.now() - liveAt < LIVE_STALE;
   let liveBoards = null; // /api/boards
   const tokens = { today: new Map(), week: new Map(), at: 0 };
@@ -2254,8 +2257,23 @@
         const r = await Link.api(`/api/agents/${a.id}`);
         if (r.error) continue;
         // Trabalhando pela tela ("esc to interrupt"): no Codex o Mini Office não marca a atividade e ele parecia livre.
-        if (BUSY_SCREEN.test(Fallback.screenText(r.screen).split('\n').filter((x) => x.trim()).slice(-12).join('\n'))) screenBusy.set(a.id, Date.now());
+        const lines = Fallback.screenText(r.screen).split('\n').filter((x) => x.trim());
+        if (BUSY_SCREEN.test(lines.slice(-12).join('\n'))) screenBusy.set(a.id, Date.now());
         else screenBusy.delete(a.id);
+        // Preso: "trabalhando" com a tela igual (fora o relógio) há 15 min. A Central destrava sozinha:
+        // Esc interrompe e um recado manda retomar do ponto em que parou. No máximo a cada 30 min.
+        const sig = lines.slice(-40).join('\n').replace(/\d+/g, '#');
+        const seenSig = screenSig.get(a.id);
+        if (!screenBusy.has(a.id) || !seenSig || seenSig.sig !== sig) screenSig.set(a.id, { sig, at: Date.now() });
+        else if (Date.now() - seenSig.at >= STUCK_MS && Date.now() - (unstuckAt.get(a.id) || 0) >= 2 * STUCK_MS) {
+          unstuckAt.set(a.id, Date.now());
+          const k = await Link.api(`/api/agents/${a.id}/keys`, { key: 'esc' });
+          await new Promise((ok) => setTimeout(ok, 2000));
+          const m = k.error ? k : await Link.api(`/api/agents/${a.id}/message`, { text: '[Central] Você ficou 15 minutos sem avanço na tela (comando ou espera travada) e a Central interrompeu. Retome agora de onde parou: se um comando travou, rode de outro jeito ou com tempo limite; se estava esperando algo, siga com o que dá e anote o que falta no card. Não espere a dona.' });
+          note(m.error ? `${a.name} preso há 15 min sem avanço: não deu para destravar (${errText(m.error)})` : `${a.name} estava preso há 15 min sem avanço: interrompi e mandei retomar`);
+          screenSig.delete(a.id);
+          continue;
+        }
         // Aviso que só pede Enter (ex.: o do auto mode na reserva) trava o agente: aperta Enter.
         if (r.menu?.options?.length || !Fallback.noticeOnScreen(r.screen)) continue;
         const k = await Link.api(`/api/agents/${a.id}/keys`, { key: 'enter' });

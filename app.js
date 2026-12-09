@@ -2246,7 +2246,7 @@
         const r = await Link.api(`/api/agents/${a.id}`);
         if (r.error) continue;
         // Trabalhando pela tela ("esc to interrupt"): no Codex o Mini Office não marca a atividade e ele parecia livre.
-        if (BUSY_SCREEN.test(String(r.screen || '').slice(-1500))) screenBusy.set(a.id, Date.now());
+        if (BUSY_SCREEN.test(Fallback.screenText(r.screen).split('\n').filter((x) => x.trim()).slice(-12).join('\n'))) screenBusy.set(a.id, Date.now());
         else screenBusy.delete(a.id);
         // Aviso que só pede Enter (ex.: o do auto mode na reserva) trava o agente: aperta Enter.
         if (r.menu?.options?.length || !Fallback.noticeOnScreen(r.screen)) continue;

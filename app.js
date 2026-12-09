@@ -2479,6 +2479,8 @@
       return { files: files ? { ...files, remote: null } : null, config: safe, live: Link.status() === 'on' };
     },
     api: (path, body) => Link.api(path, body),
+    // Entregas (só leitura: git e GitHub). O PC só aceita a pasta de um escritório conhecido.
+    deliveries: (cwd, force) => window.central.deliveries(String(cwd || ''), !!force),
     push: async (body) => {
       if (body.op === 'test') return window.central.push({ op: 'send', title: 'Central dos Agentes', body: 'Teste: as notificações da Central chegam neste celular. 🎉', tag: 'teste' });
       return window.central.push(body);

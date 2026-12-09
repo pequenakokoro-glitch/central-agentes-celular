@@ -690,10 +690,86 @@
     const grid = h('div', { class: 'grid' });
     const left = h('div', { class: 'col' });
     const right = h('div', { class: 'col' });
-    left.append(attentionBox(), chartBox());
-    right.append(...[prBox()].filter(Boolean), goalsSummary(), risksBox(4), teamMini());
+    left.append(...[launchBox()].filter(Boolean), attentionBox(), chartBox());
+    right.append(iasBox(), ...[prBox()].filter(Boolean), goalsSummary(), risksBox(4), teamMini());
     grid.append(left, right);
     view.append(grid);
+  }
+
+  // Agente cuja ferramenta (Claude ou Codex) está no modo reserva: qual IA está respondendo por ele.
+  function reserveChip(r) {
+    const fb = config.fallbackState?.[r.id];
+    if (fb) return h('div', { class: 'run r-waiting' }, `🔁 reserva da Central: ${NAMES[fb.on] || fb.on}`);
+    const res = files?.ias?.reserve?.[r.provider];
+    if (!res?.on) return null;
+    const q = Ias.build({ usage: files.usage || {}, ias: files.ias || {} }).queue;
+    return h('div', { class: 'run r-waiting', title: 'O limite acabou; o OmniRoute responde no lugar, pela fila do painel IAs.' }, `🔁 reserva: ${q?.current?.label || 'OmniRoute'}`);
+  }
+
+  // IAs: uso do Claude e do Codex, quando o limite volta, a reserva e qual IA da fila responde agora.
+  function iasBox() {
+    const v = Ias.build({ usage: files.usage || {}, ias: files.ias || {}, now: Date.now() });
+    const when = (t) => {
+      if (!t) return '';
+      const d = new Date(t);
+      const same = d.toDateString() === new Date().toDateString();
+      return same ? d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    };
+    const q = v.queue;
+    const box = section('🧠 IAs', h('span', { class: `count${v.anyReserve ? ' warn' : ''}` }, v.anyReserve ? `🔁 reserva${q?.current ? `: ${q.current.label}` : ''}` : 'normal'), 'ias-box');
+    for (const t of v.tools) {
+      const line = h('div', { class: 'ia-line' }, h('b', {}, t.name), t.plan ? h('span', { class: 'hint' }, t.plan) : null, h('span', { class: `run ${t.reserve ? 'r-waiting' : t.status === 'ok' ? 'r-review' : 'r-stopped'}` }, t.reserve ? '🔁 na reserva' : t.status === 'ok' ? '✔️ no plano' : t.status === 'loggedOut' ? 'sem leitura' : '—'));
+      const bars = h('div', { class: 'ia-bars' }, ...t.windows.map((w) => h('span', { class: 'ia-win', title: w.resetsAt ? `zera ${when(w.resetsAt)}` : '' }, `${w.name}: `, h('span', { class: 'share-bar' }, h('i', { style: `width:${Math.min(100, w.percent)}%` })), ` ${w.percent}%`, w.resetsAt ? h('span', { class: 'hint' }, ` · zera ${when(w.resetsAt)}`) : null)));
+      box.append(...[line, t.windows.length ? bars : null, t.back || t.note ? h('p', { class: 'hint' }, [t.note, t.back ? `limite volta ${when(t.back)}` : ''].filter(Boolean).join(' · ')) : null].filter(Boolean));
+    }
+    if (q) {
+      box.append(h('h3', {}, `Fila da reserva (${q.name})`));
+      box.append(h('p', { class: 'hint' }, q.current ? `Respondendo agora: ${q.current.label}${q.lastAt ? ` (${ago(Date.now() - q.lastAt)})` : ''}${q.next ? ` · se ela recusar, a próxima é ${q.next.label}` : ''}.` : 'Nenhuma IA da fila respondeu nas últimas horas.'));
+      box.append(h('ol', { class: 'ia-queue' }, ...q.items.map((x) => h('li', { class: x.current ? 'on' : x.next ? 'next' : '' },
+        h('span', { class: 'card-title' }, x.label),
+        h('span', { class: 'hint' }, x.provider),
+        x.current ? h('span', { class: 'run r-running' }, '▶ agora') : x.next ? h('span', { class: 'run r-waiting' }, '⏭ próxima') : null,
+        x.cooling ? h('span', { class: 'run r-stopped' }, '⏳ no limite') : null,
+        h('span', { class: 'hint' }, x.ok || x.limited ? `24 h: ${x.ok} respostas${x.limited ? ` · ${x.limited} recusas por limite` : ''}${x.tokens ? ` · ${tok(x.tokens)}` : ''}` : 'sem uso em 24 h')))));
+    } else if (v.omniError) box.append(h('p', { class: 'hint' }, `Não deu para ler a fila do OmniRoute (${v.omniError}).`));
+    const central = Object.entries(config.fallbackState || {});
+    if (central.length) {
+      const names = new Map((result?.team || []).map((a) => [a.id, a.name]));
+      box.append(h('p', { class: 'hint' }, `Trocados pela Central: ${central.map(([id, s]) => `${names.get(id) || id} → ${NAMES[s.on] || s.on}`).join(', ')}`));
+    }
+    if (v.log.length) box.append(h('details', {}, h('summary', { class: 'hint' }, 'Registro da reserva'), h('pre', { class: 'screen' }, v.log.join('\n'))));
+    return box;
+  }
+
+  // Lançamento: os cards que a dona marcou como prioridade da abertura e como estão agora.
+  const LAUNCH = /prioridade (de )?lan[çc]amento|passo \d+\w? da (tabela|abertura)|trava a produ/i;
+  function launchState(c) {
+    if (c.column === 'done') return ['✔️ concluído', 'r-review', 9];
+    if (c.run?.state === 'running') return [RUN.running, 'r-running', 5];
+    if (c.run?.state === 'waiting') return [RUN.waiting, 'r-waiting', 1];
+    if (c.run?.state === 'stopped') return ['⏹ parou no meio', 'r-stopped', 0];
+    if (c.run?.state === 'queued') return [RUN.queued, 'r-stopped', 2];
+    if (c.run?.state === 'review') return ['✅ pronto: falta commit, push e Done', 'r-waiting', 3];
+    if (c.column === 'todo') return ['📥 sem dono (A fazer)', 'r-stopped', 1];
+    if (c.column === 'me') return ['🙋 com você', 'r-waiting', 1];
+    return ['⏸ não começou', 'r-stopped', 2];
+  }
+  function launchBox() {
+    const cards = officeCards().filter((c) => LAUNCH.test(c.title || ''));
+    if (!cards.length) return null;
+    const names = new Map(officeAgents().map((a) => [a.id, a.name]));
+    const open = cards.filter((c) => c.column !== 'done').map((c) => ({ c, st: launchState(c) })).sort((a, b) => a.st[2] - b.st[2]);
+    const done = cards.filter((c) => c.column === 'done');
+    const stuck = open.filter((x) => x.st[2] <= 2).length;
+    const box = section('🚀 Lançamento', h('span', { class: 'count' }, `${done.length}/${cards.length} concluídos`));
+    box.append(h('p', { class: 'hint' }, open.length ? (stuck ? `${stuck} parado(s) ou sem começar: a Central reenvia sozinha e cobra a coordenação.` : 'Tudo andando.') : 'Todos os cards do lançamento estão concluídos. 🎉'));
+    if (open.length) box.append(h('ul', { class: 'mini-cards' }, ...open.map(({ c, st }) => h('li', {},
+      h('span', { class: 'card-title', title: c.title }, c.title.replace(/^\[[^\]]*\]\s*/, '')),
+      h('span', { class: 'hint' }, names.get(c.column) || (c.column === 'todo' ? 'A fazer' : c.column === 'me' ? 'Você' : '')),
+      h('span', { class: `run ${st[1]}` }, st[0]),
+      (c.run?.state === 'stopped' || (!c.run && names.has(c.column))) && Link.status() === 'on' ? btn('Entregar', () => startCard(c.id), 'small') : null))));
+    if (done.length) box.append(h('details', {}, h('summary', { class: 'hint' }, `Concluídos (${done.length})`), h('ul', { class: 'mini-cards' }, ...done.slice(-15).reverse().map((c) => h('li', {}, h('span', { class: 'card-title', title: c.title }, c.title.replace(/^\[[^\]]*\]\s*/, '')))))));
+    return box;
   }
 
   // PRs abertos no GitHub do escritório (pelo gh do PC, junto com as Entregas).
@@ -912,7 +988,7 @@
       const tr = h(
         'tr',
         { class: `s-${r.status}`, ondblclick: () => openDrawer(r.id) },
-        h('td', {}, h('div', { class: 'who' }, face(r.id, 'md'), h('div', {}, btn(r.name, () => openDrawer(r.id), 'agent-name'), h('div', { class: 'role' }, r.profession || 'sem cargo'), r.doing ? h('div', { class: 'doing', title: r.doing }, r.doing) : null))),
+        h('td', {}, h('div', { class: 'who' }, face(r.id, 'md'), h('div', {}, btn(r.name, () => openDrawer(r.id), 'agent-name'), h('div', { class: 'role' }, r.profession || 'sem cargo'), reserveChip(r), r.doing ? h('div', { class: 'doing', title: r.doing }, r.doing) : null))),
         h('td', {}, h('span', { class: `status s-${r.status}` }, STATUS[r.status]), r.status === 'calling' && waitingSince.get(r.id) ? h('div', { class: 'role' }, ago(Date.now() - waitingSince.get(r.id))) : null),
         h('td', { class: 'n' }, num(r.open)),
         h('td', { class: 'n' }, num(r.done), r.donePrev ? h('div', { class: 'role' }, `antes: ${r.donePrev}`) : null),
@@ -963,36 +1039,133 @@
   let drawerData = null;
   let drawerFocusSay = false;
   async function openDrawer(id, focusSay = false) {
+    if (drawerId !== id) {
+      drawerDraft = '';
+      drawerData = null;
+      stopVoice();
+    }
     drawerId = id;
-    drawerData = null;
     drawerFocusSay = focusSay;
     paintDrawer();
-    if (Link.status() !== 'on') return;
+    await loadDrawer(id);
+  }
+  async function loadDrawer(id = drawerId) {
+    if (!id || Link.status() !== 'on') return;
     const r = await Link.api(`/api/agents/${id}`);
     if (drawerId !== id) return;
-    drawerData = r.error ? { error: r.error } : r;
-    paintDrawer();
+    const next = r.error ? { error: r.error } : r;
+    const same = JSON.stringify(next) === JSON.stringify(drawerData);
+    drawerData = next;
+    if (!same) paintDrawer();
   }
+  // Com o painel aberto, a conversa se atualiza sozinha (como no Mini Office).
+  setInterval(() => {
+    if (drawerId && !document.hidden) loadDrawer();
+  }, 4000);
   function closeDrawer() {
     drawerId = null;
+    stopVoice();
     $('#drawer').classList.add('hidden');
+  }
+
+  // ---------- Voz: o reconhecimento de fala do navegador escreve no campo, ao vivo ----------
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let voice = null;
+  function startVoice(ta, button) {
+    let rec;
+    try {
+      rec = new Recognition();
+    } catch {
+      return toast('Não deu para ligar o microfone.', true);
+    }
+    rec.lang = 'pt-BR';
+    rec.continuous = true;
+    rec.interimResults = true;
+    const base = ta.value.trim() ? `${ta.value.trim()} ` : '';
+    const session = { rec, button };
+    voice = session;
+    button.classList.add('rec');
+    button.textContent = '⏹';
+    rec.onresult = (ev) => {
+      if (voice !== session) return;
+      let said = '';
+      for (const r of ev.results) said += r[0].transcript;
+      drawerDraft = base + said.trim();
+      const box = $('#drawer textarea.composer') || ta;
+      box.value = drawerDraft;
+    };
+    rec.onerror = (ev) => {
+      if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') toast('O microfone foi bloqueado. Libere o microfone para a Central.', true);
+      else if (ev.error === 'network') toast(window.CENTRAL_PHONE ? 'Sem internet para reconhecer a fala.' : 'Neste app do PC o reconhecimento de fala não está disponível. Use o microfone pela Central no celular, ou o ditado do sistema.', true);
+      else if (ev.error !== 'no-speech' && ev.error !== 'aborted') toast('O microfone parou. Tente de novo.', true);
+    };
+    rec.onend = () => {
+      if (voice === session) stopVoice();
+    };
+    try {
+      rec.start();
+    } catch {
+      stopVoice();
+      toast('Não deu para ligar o microfone.', true);
+    }
+  }
+  function stopVoice() {
+    const s = voice;
+    voice = null;
+    if (!s) return;
+    s.button.classList.remove('rec');
+    s.button.textContent = '🎤';
+    try {
+      s.rec.stop();
+    } catch {}
+  }
+
+  const KEYS = [['up', '↑'], ['down', '↓'], ['enter', '⏎'], ['esc', 'Esc'], ['tab', 'Tab'], ['shiftTab', '⇧Tab'], ['ctrlC', '^C']];
+  let drawerDraft = '';
+  let drawerSent = []; // o que você mandou e ainda não apareceu na conversa
+
+  function bubble(m) {
+    const mine = m.role === 'user';
+    const time = m.pending ? '🕓' : m.at ? new Date(m.at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : '';
+    return h('div', { class: `msg ${mine ? 'mine' : 'theirs'}` }, h('div', { class: 'msg-text' }, String(m.text || '').slice(0, 4000)), h('div', { class: 'msg-time' }, time));
   }
 
   function paintDrawer() {
     const el = $('#drawer');
     const row = result?.rows.find((r) => r.id === drawerId);
     if (!row) return closeDrawer();
-    if (el.contains(document.activeElement) && document.activeElement.matches('textarea, input')) return;
+    // Guarda o que você está escrevendo e onde estava a conversa: a tela se atualiza sem atrapalhar.
+    const oldTa = el.querySelector('textarea.composer');
+    const typing = oldTa && document.activeElement === oldTa;
+    const sel = typing ? [oldTa.selectionStart, oldTa.selectionEnd] : null;
+    const oldChat = el.querySelector('.chat');
+    const atBottom = !oldChat || oldChat.scrollHeight - oldChat.scrollTop - oldChat.clientHeight < 60;
+    const chatTop = oldChat?.scrollTop || 0;
+    const openDetails = new Set([...el.querySelectorAll('details[data-k]')].filter((x) => x.open).map((x) => x.dataset.k));
+    if (voice && !el.contains(voice.button)) stopVoice();
+
     el.classList.remove('hidden');
     const on = Link.status() === 'on';
     const d = drawerData;
     const kids = [
-      h('div', { class: 'drawer-head' }, face(row.id, 'lg'), h('div', {}, h('h2', {}, row.name), h('div', { class: 'role' }, `${row.profession || 'sem cargo'} · ${row.provider || ''} ${row.model || ''}`)), h('span', { class: `status s-${row.status}` }, STATUS[row.status]), btn('×', closeDrawer, 'close', 'Fechar')),
+      h('div', { class: 'drawer-head' }, face(row.id, 'lg'), h('div', {}, h('h2', {}, row.name), h('div', { class: 'role' }, `${row.profession || 'sem cargo'} · ${row.provider || ''} ${row.model || ''}`), reserveChip(row)), h('span', { class: `status s-${row.status}` }, STATUS[row.status]), btn('×', closeDrawer, 'close', 'Fechar')),
     ];
+    let ta = null;
     if (!on) kids.push(h('p', { class: 'hint' }, errText('offline')));
     else if (!d) kids.push(h('p', { class: 'hint' }, 'Carregando…'));
     else if (d.error) kids.push(h('p', { class: 'hint' }, errText(d.error)));
     else {
+      // Conversa: seus pedidos à direita, as respostas à esquerda.
+      const messages = (d.chat || []).slice(-60);
+      const said = new Set(messages.filter((m) => m.role === 'user').map((m) => String(m.text).trim()));
+      drawerSent = drawerSent.filter((p) => p.id === row.id && !said.has(p.text) && Date.now() - p.at < 5 * 60000);
+      const items = [...messages, ...drawerSent.map((p) => ({ role: 'user', text: p.text, pending: true }))].map(bubble);
+      if (row.status === 'working') items.push(h('div', { class: 'msg theirs typing' }, h('span', { class: 'dots' }, h('i'), h('i'), h('i')), h('span', { class: 'hint' }, row.doing || 'trabalhando…')));
+      if (!items.length) items.push(h('p', { class: 'hint' }, d.tasks?.length ? 'Sem conversa nesta sessão ainda. Pedidos recentes abaixo.' : `Nenhuma mensagem com ${row.name} ainda.`));
+      const chat = h('div', { class: 'chat' }, ...items);
+      kids.push(chat);
+
+      // Aprovação ou pergunta aberta na tela: as opções viram botões.
       if (d.menu?.options?.length) {
         const menu = h('div', { class: 'menu-box' }, h('div', { class: 'menu-q' }, `✋ ${d.menu.question || 'Pergunta na tela'}`));
         if (d.tool) menu.append(h('code', { class: 'tool' }, [d.tool.tool, d.tool.detail].filter(Boolean).join(': ').slice(0, 600)));
@@ -1002,7 +1175,7 @@
             btn(`${o.n}. ${o.text}`, async (ev) => {
               ev.target.disabled = true;
               const r = await act(`/api/agents/${row.id}/choose`, { option: o.n }, 'Resposta enviada.');
-              if (r) setTimeout(() => openDrawer(row.id), 800);
+              if (r) setTimeout(() => loadDrawer(row.id), 800);
               else ev.target.disabled = false;
             }, o.n === d.menu.selected ? 'primary' : ''),
           );
@@ -1010,39 +1183,79 @@
         menu.append(opts);
         kids.push(menu);
       }
-      const say = h('form', { class: 'say' });
-      const ta = h('textarea', { rows: 3, placeholder: `Recado para ${row.name} (chega como um pedido seu)` });
-      say.append(ta, h('div', { class: 'say-row' }, h('span', { class: 'hint' }, row.running ? '' : 'Ele está fora: o recado liga o agente.'), h('button', { type: 'submit', class: 'primary' }, 'Enviar')));
+
+      // Escrever: Enter envia (Shift+Enter quebra a linha); 🎤 fala vira texto; "Só digitar" responde um "Outro".
+      const say = h('form', { class: 'say composer-box' });
+      ta = h('textarea', { rows: 2, class: 'composer', placeholder: row.running ? `Mensagem para ${row.name}` : `${row.name} está fora: a mensagem liga o agente` });
+      ta.value = drawerDraft;
+      ta.addEventListener('input', () => (drawerDraft = ta.value));
+      ta.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+          ev.preventDefault();
+          say.requestSubmit();
+        }
+      });
+      const mic = Recognition ? h('button', { type: 'button', class: 'mic', title: 'Falar (a fala vira texto no campo; confira e envie)', 'aria-label': 'Microfone' }, '🎤') : null;
+      if (mic) mic.addEventListener('click', () => (voice ? stopVoice() : startVoice(ta, mic)));
+      const typeOnly = h('button', { type: 'button', class: 'small', title: 'Escreve na tela sem apertar Enter (para responder um "Outro" ou completar um campo)' }, 'Só digitar');
+      typeOnly.addEventListener('click', async () => {
+        const text = ta.value;
+        if (!text.trim()) return;
+        const r = await act(`/api/agents/${row.id}/keys`, { text }, 'Digitado na tela.');
+        if (r) {
+          ta.value = drawerDraft = '';
+          setTimeout(() => loadDrawer(row.id), 600);
+        }
+      });
+      say.append(h('div', { class: 'composer-row' }, ta, mic, h('button', { type: 'submit', class: 'primary send' }, 'Enviar')), h('div', { class: 'say-row' }, typeOnly, h('span', { class: 'hint' }, 'Enter envia · Shift+Enter quebra a linha')));
       say.addEventListener('submit', async (ev) => {
         ev.preventDefault();
+        stopVoice();
         const text = ta.value.trim();
         if (!text) return;
-        const r = await act(`/api/agents/${row.id}/message`, { text }, 'Recado enviado.');
+        const r = await act(`/api/agents/${row.id}/message`, { text });
         if (r) {
-          ta.value = '';
-          ta.blur();
+          drawerSent.push({ id: row.id, text, at: Date.now() });
+          ta.value = drawerDraft = '';
+          paintDrawer();
+          setTimeout(() => loadDrawer(row.id), 1500);
         }
       });
       kids.push(say);
+
       const controls = h('div', { class: 'row-actions' });
       if (!row.running) controls.append(btn('▶ Ligar (conversa nova)', () => act(`/api/agents/${row.id}/start`, {}, 'Entrando.'), 'small'));
       if (!row.running && d.canResume) controls.append(btn('↺ Continuar a última sessão', () => act(`/api/agents/${row.id}/start`, { resume: true }, 'Voltando à última sessão.'), 'small'));
       if (row.running) controls.append(btn('⏹ Encerrar turno', () => stopAgent(row), 'small'));
       controls.append(btn('✏️ Editar informações', () => openEditor(row.id), 'small'));
-      controls.append(btn('↻ Atualizar', () => openDrawer(row.id), 'small'));
       kids.push(controls);
+
+      if (d.screen && row.running) {
+        const keys = h('div', { class: 'keys' }, ...KEYS.map(([k, label]) => btn(label, () => act(`/api/agents/${row.id}/keys`, { key: k }).then(() => setTimeout(() => loadDrawer(row.id), 500)), 'small')));
+        kids.push(h('details', { 'data-k': 'screen', open: openDetails.has('screen') || null }, h('summary', {}, '🖥 Tela e teclas'), h('pre', { class: 'screen' }, Fallback.screenText(d.screen).split('\n').slice(-30).join('\n')), keys));
+      }
       const theirs = officeCards().filter((c) => c.column === row.id);
-      if (theirs.length) kids.push(h('h3', {}, `Cards na coluna (${theirs.length})`), h('ul', { class: 'mini-cards' }, ...theirs.map((c) => h('li', {}, h('span', { class: 'card-title', title: c.title }, c.title), c.run ? h('span', { class: `run r-${c.run.state}` }, RUN[c.run.state] || c.run.state) : btn('Entregar', () => startCard(c.id), 'small')))));
-      if (d.screen) kids.push(h('h3', {}, 'Tela agora'), h('pre', { class: 'screen' }, Fallback.screenText(d.screen).split('\n').slice(-30).join('\n')));
-      const last = [...(d.chat || [])].reverse().find((m) => m.role === 'assistant');
-      if (last) kids.push(h('h3', {}, 'Última resposta'), h('p', { class: 'reply' }, String(last.text).slice(0, 1200)));
-      if (d.tasks?.length) kids.push(h('h3', {}, 'Pedidos recentes'), h('ul', { class: 'mini-cards' }, ...d.tasks.map((t) => h('li', {}, h('span', { class: 'card-title', title: t.text }, t.text)))));
+      if (theirs.length) kids.push(h('details', { 'data-k': 'cards', open: openDetails.has('cards') || null }, h('summary', {}, `Cards na coluna (${theirs.length})`), h('ul', { class: 'mini-cards' }, ...theirs.map((c) => h('li', {}, h('span', { class: 'card-title', title: c.title }, c.title), c.run ? h('span', { class: `run r-${c.run.state}` }, RUN[c.run.state] || c.run.state) : btn('Entregar', () => startCard(c.id), 'small'))))));
+      if (d.tasks?.length) kids.push(h('details', { 'data-k': 'tasks', open: openDetails.has('tasks') || null }, h('summary', {}, 'Pedidos recentes'), h('ul', { class: 'mini-cards' }, ...d.tasks.map((t) => h('li', {}, h('span', { class: 'card-title', title: t.text }, t.text))))));
       if (d.usage) kids.push(h('p', { class: 'hint' }, `Tokens: hoje ${tok(d.usage.today?.tokens)} · 7 dias ${tok(d.usage.week?.tokens)} · total ${tok(d.usage.all?.tokens)}`));
     }
+    const micWas = voice?.button;
     el.replaceChildren(...kids);
-    if (drawerFocusSay) {
+    // A voz continua no botão novo.
+    if (micWas && ta) {
+      const nb = el.querySelector('button.mic');
+      if (nb) {
+        voice.button = nb;
+        nb.classList.add('rec');
+        nb.textContent = '⏹';
+      }
+    }
+    const chat = el.querySelector('.chat');
+    if (chat) chat.scrollTop = atBottom ? chat.scrollHeight : chatTop;
+    if (ta && (typing || drawerFocusSay)) {
       drawerFocusSay = false;
-      el.querySelector('textarea')?.focus();
+      ta.focus();
+      if (sel) ta.setSelectionRange(sel[0], sel[1]);
     }
   }
 
@@ -1791,7 +2004,7 @@
   function autoBox() {
     const cfg = autoCfg();
     const box = section('🤖 Equipe no automático', h('span', { class: `status ${cfg.enabled ? 's-working' : 's-away'}` }, cfg.enabled ? 'ligado' : 'desligado'));
-    box.append(h('p', { class: 'hint' }, 'Você não precisa ser intermediária. A cada minuto a Central liga a coordenação se ela estiver fora, entrega o próximo card da coluna para quem está livre (nunca os marcados [espera], [pausado] ou bloqueados) e avisa a coordenação quando alguém está livre sem card e há fila.'));
+    box.append(h('p', { class: 'hint' }, 'Você não precisa ser intermediária. A cada minuto a Central: liga a coordenação se ela estiver fora; entrega o próximo card da coluna a quem está livre (nunca os [espera], [pausado] ou bloqueados) e reenvia os que pararam; e cobra a Elisa, que é quem passa os cards (gente parada sem card, cards prontos para Done, perguntas que ela faria a você).'));
     const enabled = h('input', { type: 'checkbox', checked: cfg.enabled || null });
     enabled.addEventListener('change', async () => {
       config = await window.central.setConfig({ auto: { ...cfg, enabled: enabled.checked } });

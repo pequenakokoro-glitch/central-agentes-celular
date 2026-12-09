@@ -1367,3 +1367,34 @@ table.agents td.n {
 .name-pair input { flex: 1; min-width: 0; }
 .strip-item.new .face-letter { color: var(--accent); font-size: 18px; }
 @media (max-width: 760px) { .look-row { grid-template-columns: 1fr; } }
+
+/* Painel das IAs */
+.ias-box .ia-line { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.ias-box .ia-bars { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 4px 0 2px; font-size: 13px; }
+.ias-box .ia-win { display: inline-flex; align-items: center; gap: 4px; }
+.ias-box .count.warn { color: var(--warn, #c77700); }
+.ia-queue { margin: 4px 0 0; padding-left: 22px; display: grid; gap: 4px; }
+.ia-queue li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+.ia-queue li.on .card-title { font-weight: 700; }
+.ia-queue li.next .card-title { text-decoration: underline dotted; }
+
+/* Conversa com o agente (como no Mini Office) */
+.drawer .chat { display: flex; flex-direction: column; gap: 6px; max-height: 46vh; min-height: 120px; overflow-y: auto; padding: 8px; margin-bottom: 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; }
+.drawer .msg { max-width: 86%; padding: 7px 10px 4px; border-radius: 12px; font-size: 13px; line-height: 1.4; }
+.drawer .msg-text { white-space: pre-wrap; word-break: break-word; }
+.drawer .msg-time { font-size: 10px; opacity: 0.6; text-align: right; margin-top: 2px; }
+.drawer .msg.mine { align-self: flex-end; background: color-mix(in srgb, var(--accent) 28%, var(--panel)); border-bottom-right-radius: 4px; }
+.drawer .msg.theirs { align-self: flex-start; background: var(--hover); border-bottom-left-radius: 4px; }
+.drawer .msg.typing { display: flex; align-items: center; gap: 8px; }
+.drawer .dots { display: inline-flex; gap: 3px; }
+.drawer .dots i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: 0.4; animation: dots 1.2s infinite; }
+.drawer .dots i:nth-child(2) { animation-delay: 0.2s; }
+.drawer .dots i:nth-child(3) { animation-delay: 0.4s; }
+@keyframes dots { 0%, 80%, 100% { opacity: 0.25; } 40% { opacity: 1; } }
+.composer-row { display: flex; gap: 6px; align-items: flex-end; }
+.composer-row textarea { flex: 1; resize: vertical; min-height: 42px; }
+.composer-row .mic { font-size: 18px; padding: 6px 10px; }
+.composer-row .mic.rec { background: #c0392b; color: #fff; animation: dots 1.2s infinite; }
+.drawer .keys { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.drawer details { margin-top: 8px; }
+.drawer details > summary { cursor: pointer; font-weight: 600; }

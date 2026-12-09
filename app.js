@@ -181,9 +181,11 @@
     if (!l) return { status: 'away', running: false };
     if (!l.running) return { status: 'away', running: false, l };
     const key = l.activity?.key;
-    const calling = key === 'approval' || key === 'calling' || l.attention === 'approval' || l.attention === 'question' || l.attention === 'reply' || l.menu;
+    // Mesmo critério do Mini Office: "respondeu" (reply) não é chamar. No Codex a marca fica mesmo depois
+    // que ele volta a trabalhar, e aí o painel mostrava 0 trabalhando.
+    const calling = key === 'approval' || key === 'calling' || l.attention === 'approval' || l.attention === 'question' || l.menu;
     if (calling) return { status: 'calling', running: true, l };
-    if ((!key || IDLE_KEYS.has(key)) && !l.background) return { status: 'idle', running: true, l };
+    if ((!key || IDLE_KEYS.has(key)) && !l.background) return { status: l.attention === 'reply' ? 'calling' : 'idle', running: true, l };
     return { status: 'working', running: true, l };
   }
 
@@ -191,7 +193,7 @@
     return officeAgents().map((a) => {
       const s = statusOf(a);
       const l = s.l;
-      let attention = l?.attention || null;
+      let attention = s.status === 'working' ? null : l?.attention || null; // marca velha de "respondeu" com ele já trabalhando
       if (s.status === 'calling' && !attention) attention = l?.menu || l?.activity?.key === 'approval' ? 'approval' : 'question';
       return {
         id: a.id,
@@ -235,6 +237,9 @@
       waitingSince,
       live: Link.status() === 'on',
     });
+    // Itens com "ciente" (da dona, da coordenação ou da Central) saem da lista por 12 h, ou até mudarem.
+    const acks = config.attentionAck || {};
+    if (result && Object.keys(acks).length) result.attention = result.attention.filter((a) => !(Date.now() - (acks[attSig(a)] || 0) < ACK_TTL));
     result.team = list;
     if (config.autoDone) {
       result.insights = result.insights.filter((i) => i.key !== 'reviewPile');
@@ -544,8 +549,19 @@
     mine: 'resolva o que der sem a dona; peça só aprovação',
     oldTodo: 'distribua ou feche os cards antigos de A fazer',
   };
+  const ACK_TTL = 12 * 3600000;
+  const attSig = (a) => [a.key, a.agentId || '', a.cardId || '', a.vars?.n ?? a.url ?? ''].join('|');
+  async function ackAttention(a) {
+    if (a.key === 'reply' && a.agentId) await Link.api(`/api/agents/${a.agentId}/keys`, { key: 'esc' }); // tira a marca no Mini Office
+    const acks = Object.fromEntries(Object.entries(config.attentionAck || {}).filter(([, at]) => Date.now() - at < ACK_TTL));
+    acks[a.sig || attSig(a)] = Date.now();
+    config = await window.central.setConfig({ attentionAck: acks });
+    render();
+    return { ok: true };
+  }
   function attentionItems() {
-    const base = (result?.attention || []).map((a) => ({ key: a.key, level: a.level, text: attentionText(a), agentId: a.agentId || null, cardId: a.cardId || null, hint: ATT_HINT[a.key] || '' }));
+    const base = (result?.attention || []).map((a) => ({ key: a.key, level: a.level, text: attentionText(a), agentId: a.agentId || null, cardId: a.cardId || null, hint: ATT_HINT[a.key] || '', sig: attSig(a) }));
+    const acks = config.attentionAck || {};
     // Cards do lançamento que não estão andando vêm antes de tudo (o mesmo card sai da lista comum).
     const names = new Map(officeAgents().map((a) => [a.id, a.name]));
     const launch = officeCards()
@@ -554,8 +570,9 @@
         const [st] = launchState(c);
         const who = names.get(c.column) || (c.column === 'todo' ? 'sem dono' : c.column === 'me' ? 'com a dona' : '');
         const hint = c.run?.state === 'review' ? 'confira, commit, push e Done' : c.column === 'todo' ? 'dê um dono agora' : c.column === 'me' ? 'resolva o que der sem a dona; peça só aprovação' : 'reenvie e acompanhe até terminar';
-        return { key: 'launch', level: 'high', text: `🚀 Lançamento: ${c.title.replace(/^\[[^\]]*\]\s*/, '').slice(0, 110)} (${who}; ${st})`, agentId: names.has(c.column) ? c.column : null, cardId: c.id, hint };
-      });
+        return { key: 'launch', level: 'high', text: `🚀 Lançamento: ${c.title.replace(/^\[[^\]]*\]\s*/, '').slice(0, 110)} (${who}; ${st})`, agentId: names.has(c.column) ? c.column : null, cardId: c.id, hint, sig: `launch|${c.id}|${st}` };
+      })
+      .filter((x) => !(Date.now() - (acks[x.sig] || 0) < ACK_TTL));
     const ids = new Set(launch.map((x) => x.cardId));
     return [...launch, ...base.filter((x) => !x.cardId || !ids.has(x.cardId))];
   }
@@ -685,6 +702,7 @@
   }
 
   // ---------- Render ----------
+  let lastViewHtml = '';
   function render() {
     compute();
     paintTop();
@@ -695,12 +713,21 @@
       paintLiveBits();
       return; // não apaga o que você está digitando
     }
-    view.replaceChildren();
-    if (!files) return view.append(h('p', { class: 'empty' }, 'Lendo os dados do Mini Office…'));
-    if (!files.exists) return view.append(noData());
-    if (!officeCwd) return view.append(h('p', { class: 'empty' }, window.CENTRAL_PHONE ? 'Conectando ao seu PC… (a Central precisa estar aberta lá)' : 'Nenhum escritório no Mini Office ainda.'));
-    ({ overview, agents: agentsView, board, deliveries: deliveriesView, improve, goals: goalsView })[tab]?.(view);
-    view.scrollTop = scroll;
+    // Monta fora da tela e só troca se mudou: redesenhar igual a cada leitura fazia a tela pular (Metas).
+    const next = document.createElement('div');
+    if (!files) next.append(h('p', { class: 'empty' }, 'Lendo os dados do Mini Office…'));
+    else if (!files.exists) next.append(noData());
+    else if (!officeCwd) next.append(h('p', { class: 'empty' }, window.CENTRAL_PHONE ? 'Conectando ao seu PC… (a Central precisa estar aberta lá)' : 'Nenhum escritório no Mini Office ainda.'));
+    else ({ overview, agents: agentsView, board, deliveries: deliveriesView, improve, goals: goalsView })[tab]?.(next);
+    const html = `${tab}|${next.innerHTML}`;
+    if (html !== lastViewHtml || !view.childElementCount) {
+      lastViewHtml = html;
+      // Guarda o que estava aberto (detalhes) para nada fechar na troca.
+      const opened = new Set([...view.querySelectorAll('details[open] > summary')].map((x) => x.textContent));
+      view.replaceChildren(...next.childNodes);
+      for (const d of view.querySelectorAll('details')) if (opened.has(d.querySelector(':scope > summary')?.textContent)) d.open = true;
+      view.scrollTop = scroll;
+    }
     if (drawerId) paintDrawer();
   }
 
@@ -764,11 +791,30 @@
 
   const periodName = () => (days === 1 ? 'hoje' : `${days} dias`);
 
+  // Números grandes do começo do painel: cards parados com agentes e PRs abertos.
+  const big = (el) => (el.classList.add('big'), el);
+  function bigTiles() {
+    const ids = new Set(officeAgents().map((a) => a.id));
+    const open = officeCards().filter((c) => ids.has(c.column) && c.run?.state !== 'running');
+    const stopped = open.filter((c) => c.run?.state === 'stopped').length;
+    const review = open.filter((c) => c.run?.state === 'review').length;
+    const waiting = open.length - stopped - review;
+    if (window.central.deliveries) loadDeliveries();
+    const pulls = dlv.data?.pulls;
+    const oldest = (pulls || []).reduce((m, p) => Math.min(m, new Date(p.at).getTime() || m), Date.now());
+    const drafts = (pulls || []).filter((p) => p.draft).length;
+    return [
+      big(tile('Cards parados', String(open.length), `${stopped} pararam no meio · ${review} prontos sem Done · ${waiting} sem começar`, open.length ? 'warn' : 'ok', () => switchTab('board'))),
+      big(tile('PRs abertos', pulls ? String(pulls.length) : '—', pulls ? (pulls.length ? `${drafts ? `${drafts} rascunho(s) · ` : ''}o mais antigo ${ago(Date.now() - oldest)}` : 'nenhum aberto') : 'lendo o GitHub…', pulls?.length ? 'warn' : 'ok', () => switchTab('deliveries'))),
+    ];
+  }
+
   function overview(view) {
     const k = result.kpis;
     const tiles = h(
       'div',
       { class: 'tiles' },
+      ...bigTiles(),
       tile('Esperando você', String(k.waiting), k.waiting ? 'aprovações e perguntas' : 'ninguém parado por você', k.waiting ? 'warn' : 'ok', () => switchTab('agents')),
       tile('Agentes trabalhando', `${k.working}/${k.team}`, `${k.running} no escritório`, '', () => switchTab('agents')),
       tile(`Concluídos (${periodName()})`, num(k.done), delta(k.done, k.donePrev)),
@@ -907,8 +953,9 @@
     if (a.action === 'start' && a.cardId) actions.append(btn('Entregar card', () => startCard(a.cardId), 'small primary', 'Manda o card para o agente começar (liga o agente se estiver fora)'));
     if (a.action === 'board') actions.append(btn('Ver quadro', () => switchTab('board'), 'small'));
     if (a.action === 'link' && a.url) actions.append(btn('Abrir PR', () => window.central.openExternal(a.url), 'small'));
+    actions.append(btn('✓ Ciente', () => ackAttention(a), 'small', a.key === 'reply' ? 'Tira da lista e a marca de "respondeu" no Mini Office' : 'Já tratei / não precisa: tira da lista por 12 h (volta se mudar)'));
     if (!on) for (const b of actions.querySelectorAll('button.primary')) (b.disabled = true), (b.title = errText('offline'));
-    return h('li', { class: `lvl-${a.level}` }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'sr' }, a.level === 'high' ? 'Urgente: ' : a.level === 'medium' ? 'Importante: ' : 'Aviso: '), h('span', { class: 'alert-text', title: attentionText(a) }, attentionText(a)), actions);
+    return h('li', { class: `lvl-${a.level}${a.agentId ? ' row-open' : ''}`, onclick: a.agentId ? (e) => !e.target.closest('button, a') && openDrawer(a.agentId) : null }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'sr' }, a.level === 'high' ? 'Urgente: ' : a.level === 'medium' ? 'Importante: ' : 'Aviso: '), h('span', { class: 'alert-text', title: attentionText(a) }, attentionText(a)), actions);
   }
 
   // Concluídos por dia (barras) e criados por dia (linha), mesma escala: cards.
@@ -1084,7 +1131,7 @@
       if (!on) for (const b of actions.querySelectorAll('button')) (b.disabled = true), (b.title = errText('offline'));
       const tr = h(
         'tr',
-        { class: `s-${r.status}`, ondblclick: () => openDrawer(r.id) },
+        { class: `s-${r.status} row-open`, title: `Abrir o chat de ${r.name}`, onclick: (e) => !e.target.closest('button, a, input, select, textarea, label, summary') && openDrawer(r.id) },
         h('td', {}, h('div', { class: 'who' }, face(r.id, 'md'), h('div', {}, btn(r.name, () => openDrawer(r.id), 'agent-name'), h('div', { class: 'role' }, r.profession || 'sem cargo'), reserveChip(r), r.doing ? h('div', { class: 'doing', title: r.doing }, r.doing) : null))),
         h('td', {}, h('span', { class: `status s-${r.status}` }, STATUS[r.status]), r.status === 'calling' && waitingSince.get(r.id) ? h('div', { class: 'role' }, ago(Date.now() - waitingSince.get(r.id))) : null),
         h('td', { class: 'n' }, num(r.open)),
@@ -2166,10 +2213,14 @@
   // ---------- Equipe no automático ----------
   // A dona não é intermediária: liga a coordenadora, entrega o próximo card a quem está livre e
   // cutuca a coordenadora quando alguém fica sem card (Auto).
-  let autoBusy2 = false;
+  let autoBusy2 = 0;
+  // Riscos com melhoria que a coordenação aplica (uso da conta é da reserva; cards parados a Central já reenvia).
+  const AUTO_RISKS = new Set(['backlog', 'throughputDrop', 'leadRise', 'bottleneck', 'busFactor', 'coordinator', 'staleTodo']);
   const autoCfg = () => ({ ...Auto.DEFAULTS, ...(config.auto || {}) });
   async function runAuto() {
-    if (window.CENTRAL_PHONE || autoBusy2) return;
+    if (window.CENTRAL_PHONE) return;
+    if (autoBusy2 && Date.now() - autoBusy2 < 3 * 60000) return; // giro anterior preso há 3 min: segue sem ele
+    if (autoBusy2) note0('o giro anterior ficou preso mais de 3 min; segui sem ele');
     // Motivo de não agir fica guardado e aparece no quadro do automático: parado sem explicação ninguém percebe.
     const why = !autoCfg().enabled ? 'desligado' : Link.status() !== 'on' ? `sem conexão com o Mini Office (${Link.status()})` : !liveFresh() ? `sem resposta do Mini Office ${live ? ago(Date.now() - liveAt) : "desde que abriu"}` : !result ? 'sem dados' : '';
     if (why) {
@@ -2178,12 +2229,12 @@
     }
     if (config.autoWhy) config = await window.central.setConfig({ autoWhy: '', autoWhyAt: new Date().toISOString() });
     const coord = coordinator();
-    autoBusy2 = true;
+    autoBusy2 = Date.now();
     try {
       const rowsById = new Map((result.rows || []).map((r) => [r.id, r]));
       const rows = result.team.map((a) => ({ ...a, runningCard: rowsById.get(a.id)?.runningCard || null }));
       const skip = new Set([...Object.keys(config.fallbackState || {}), ...cleaning()]);
-      const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip, attention: attentionItems().filter((a) => a.level !== 'low') });
+      const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip, attention: attentionItems(), priority: (c) => LAUNCH.test(c.title || '') });
       const log = [...(config.autoLog || [])];
       const note = (text) => log.unshift({ at: new Date().toISOString(), text });
       // Aviso que só pede Enter (ex.: o do auto mode na reserva) trava o agente: aperta Enter.
@@ -2200,19 +2251,47 @@
         } else if (x.kind === 'start') {
           const card = officeCards().find((c) => c.id === x.cardId);
           const r = card ? await deliverCard(card) : { error: 'notFound' };
-          note(r.error ? `${x.name} livre: não deu para entregar "${x.title.slice(0, 60)}" (${errText(r.error)})` : `${x.name} livre: entreguei "${x.title.slice(0, 70)}"`);
+          const who = x.wake ? `${x.name} estava fora com card` : `${x.name} livre`;
+          note(r.error ? `${who}: não deu para entregar "${x.title.slice(0, 60)}" (${errText(r.error)})` : `${who}: ${x.wake ? 'chamei e ' : ''}entreguei "${x.title.slice(0, 70)}"`);
+        } else if (x.kind === 'move') {
+          const m = await Link.api('/api/boards/move', { cwd: officeCwd, id: x.cardId, column: x.id });
+          const r = m.error ? m : await Link.api('/api/boards/start', { cwd: officeCwd, id: x.cardId });
+          note(r.error ? `${x.name} livre: não deu para passar "${x.title.slice(0, 60)}" da fila de ${x.from} (${errText(r.error)})` : `${x.name} livre: passei "${x.title.slice(0, 70)}" da fila de ${x.from} (mesma função) e entreguei`);
+        } else if (x.kind === 'ack') {
+          // "Ciente": Esc no campo vazio só tira a marca de "respondeu" no Mini Office; não gasta token.
+          const r = await Link.api(`/api/agents/${x.id}/keys`, { key: 'esc' });
+          note(r.error ? `${x.name} respondeu: não deu para dar ciente (${errText(r.error)})` : `${x.name} terminou e respondeu (a coordenação já recebeu): dei ciente e saiu do Atenção agora`);
         } else if (x.kind === 'nudge') {
           const r = await Link.api(`/api/agents/${x.id}/message`, { text: x.text });
           note(r.error ? `Não deu para avisar ${x.name} (${errText(r.error)})` : `Avisei ${x.name}: ${x.text.split(/\. Distribua|\n/)[0].replace('[Central] ', '').slice(0, 160)}`);
         }
       }
-      if (d.actions.length || JSON.stringify(d.state) !== JSON.stringify(config.autoState || {})) {
+      // Melhorias dos riscos, sem esperar ninguém: um card por risco para a coordenação, no máximo a cada 3 dias.
+      const improveAt = { ...(config.improveAt || {}) };
+      if (coord) {
+        for (const r of result.risks || []) {
+          if (!AUTO_RISKS.has(r.key) || Date.now() - (improveAt[r.key] || 0) < 3 * 24 * 3600000) continue;
+          const t = riskText(r);
+          const a = await Link.api('/api/boards/add', { cwd: officeCwd, title: `Melhoria de processo: ${t.title}`.slice(0, 300), details: `${t.why}\n\nO que fazer: ${t.fix}\n\n(Criado sozinho pela Central dos Agentes a partir dos riscos do quadro. Aplique e mova para Done.)`, column: coord.id, start: false });
+          if (a.error) continue;
+          improveAt[r.key] = Date.now();
+          note(`Risco "${t.title.slice(0, 80)}": criei o card de melhoria na coluna de ${coord.name}`);
+        }
+      }
+      if (JSON.stringify(improveAt) !== JSON.stringify(config.improveAt || {})) config = await window.central.setConfig({ improveAt });
+      if (log.length !== (config.autoLog || []).length || d.actions.length || JSON.stringify(d.state) !== JSON.stringify(config.autoState || {})) {
         config = await window.central.setConfig({ autoState: d.state, autoLog: log.slice(0, 40) });
         if (d.actions.length) setTimeout(refreshLive, 3000);
       }
+    } catch (e) {
+      // Erro calado deixava o automático parado sem ninguém saber: guarda o motivo e aparece no quadro.
+      config = await window.central.setConfig({ autoWhy: `erro: ${String(e?.message || e).slice(0, 160)}`, autoWhyAt: new Date().toISOString() });
     } finally {
-      autoBusy2 = false;
+      autoBusy2 = 0;
     }
+  }
+  function note0(text) {
+    window.central.setConfig({ autoLog: [{ at: new Date().toISOString(), text }, ...(config.autoLog || [])].slice(0, 40) }).then((c) => (config = c));
   }
   setInterval(runAuto, 60000);
 
@@ -2425,17 +2504,19 @@
     const b = $('#update');
     if (!b) return;
     b.classList.toggle('hidden', !upd?.available);
-    if (upd?.available) b.textContent = `⬆ Atualizar Central (${upd.log.length})`;
+    if (upd?.available && !updBusy) {
+      b.textContent = `⬆ Nova versão: atualizar (${upd.log.length})`;
+      b.title = `Um clique baixa, testa, instala e abre de novo.\n\nNovidades:\n${upd.log.map((l) => `• ${l.replace(/^\w+ /, '')}`).join('\n')}`;
+    }
   }
   if (window.central.updateCheck) {
     setTimeout(checkUpdate, 15000);
-    setInterval(checkUpdate, 30 * MIN);
+    setInterval(checkUpdate, 5 * MIN);
     window.central.onUpdateStep?.((step) => {
       $('#update').textContent = `⏳ ${step}…`;
     });
     $('#update').addEventListener('click', async () => {
       if (updBusy || !upd?.available) return;
-      if (!confirm(`Atualizar a Central?\n\nNovidades:\n${upd.log.map((l) => `• ${l.replace(/^\w+ /, '')}`).join('\n')}\n\nA Central baixa, testa, reinstala e abre de novo sozinha.`)) return;
       updBusy = true;
       const b = $('#update');
       b.disabled = true;
@@ -2467,7 +2548,7 @@
   });
 
   // Ferramentas de equipe de quem está na reserva (bin/mcp-equipe.js -> ponte -> aqui).
-  const teamTools = Team.create({ api: (p, b) => Link.api(p, b), files: () => files, getConfig: () => config, setConfig: async (patch) => (config = await window.central.setConfig(patch)), attention: () => attentionItems() });
+  const teamTools = Team.create({ api: (p, b) => Link.api(p, b), files: () => files, getConfig: () => config, setConfig: async (patch) => (config = await window.central.setConfig(patch)), attention: () => attentionItems(), ack: (x) => ackAttention(x) });
   window.central.onBridge?.((payload) => (Link.status() === 'on' ? teamTools.call(payload) : Promise.resolve({ error: errText('offline') })));
   window.central.paths?.().then((p) => (paths = p));
 

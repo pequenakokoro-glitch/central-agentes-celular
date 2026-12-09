@@ -19,7 +19,7 @@ const Team = (() => {
     return null;
   }
 
-  function create({ api, files, getConfig, setConfig, attention = () => [] }) {
+  function create({ api, files, getConfig, setConfig, attention = () => [], ack = async () => ({ error: 'unavailable' }) }) {
     const agents = () => files()?.agents || [];
     const byId = (id) => agents().find((a) => a.id === id) || null;
 
@@ -62,7 +62,7 @@ const Team = (() => {
             profession: a.profession || byId(a.id)?.profession || '',
             office: a.office,
             folder: a.cwd,
-            status: !a.running ? 'out of the office' : a.attention ? 'waiting for the user' : a.activity && !['idle', 'waiting', 'arrived'].includes(a.activity.key) ? 'working' : 'free',
+            status: !a.running ? 'out of the office' : a.status === 'working' ? 'working' : a.attention || a.status === 'calling' ? 'waiting for the user' : a.activity && !['idle', 'waiting', 'arrived'].includes(a.activity.key) ? 'working' : 'free',
             doing: a.activity?.text || '',
             task: a.task?.text || '',
           }));
@@ -163,6 +163,15 @@ const Team = (() => {
         const items = attention();
         if (!items.length) return ok('Atenção agora: vazia. Nada pendente. 🎉');
         return ok(`Atenção agora (${items.length}). Trate um por um até zerar; cada item sai sozinho quando resolvido:\n${items.map((x, i) => `${i + 1}. ${x.text}${x.agentId ? ` [agente ${x.agentId}]` : ''}${x.cardId ? ` [card ${x.cardId}]` : ''}${x.hint ? ` → ${x.hint}` : ''}`).join('\n')}`);
+      },
+      async attention_ack(me, { item }) {
+        if (me.id !== 'dona' && !isCoordinator(me)) return fail('Coordinator only.');
+        const items = attention();
+        const x = items[Number(item) - 1];
+        if (!x) return fail(`No item ${item}. Use attention_now: the list has ${items.length}.`);
+        const r = await ack(x);
+        if (r?.error) return fail(r.error);
+        return ok(`Ciente: "${x.text}" saiu do Atenção agora. Faltam ${items.length - 1}. Use attention_now de novo: os números mudam.`);
       },
       async answer_permission(me, { agent_id, option }) {
         if (!isCoordinator(me)) return fail('Only the coordinator can answer permission menus.');

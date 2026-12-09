@@ -13,6 +13,11 @@
   const GIVE_GAP = 2 * MIN; // depois de entregar um card a alguém, dá 2 min para ele pegar antes de mandar outro
   const ASK_GRACE = 2 * MIN;
   const IDLE_LONG = 3 * MIN; // alguém livre sem card há tanto tempo: avisa mesmo com a coordenadora ocupada
+  const REPLY_ACK = 3 * MIN; // terminou, respondeu e não tem mais card: a Central dá ciente (Esc) e ele sai do Atenção agora
+  const ACK_AGAIN = 10 * MIN;
+  const WAKE_AGENT = 10 * MIN; // agente fora com card: chama e entrega (um por vez)
+  // Itens do Atenção agora que a própria Central resolve (sem gastar token); o resto é da coordenação.
+  const CENTRAL_KEYS = new Set(['reply', 'idleWithCards', 'awayWithCards', 'cardStopped']);
   const QUEUED_STALE = 5 * MIN; // card "na fila" com o agente parado: a entrega se perdeu // deixa o encaminhamento para a coordenação agir antes
 
   const HOLD = /^\s*\[(espera|pausad|aguard|bloquead)|bloquead|n[aã]o (come[cç]|inici)/i;
@@ -20,7 +25,7 @@
 
   // rows: [{id,name,running,status,attention,menu,runningCard}]; cards: [{id,title,column,run}]
   // state: {seen:{id:at}, cards:{cardId:at}, wakeAt, nudgeAt}
-  function decide({ rows, cards, coordinatorId, config, state, now, skip = new Set(), attention = [] }) {
+  function decide({ rows, cards, coordinatorId, config, state, now, skip = new Set(), attention = [], priority = () => false }) {
     const cfg = { ...DEFAULTS, ...(config || {}) };
     const st = { seen: {}, cards: {}, wakeAt: 0, nudgeAt: 0, ...(state || {}) };
     const seen = {};
@@ -50,7 +55,11 @@
       }
       return false;
     };
-    const queue = (id) => cards.filter((c) => c.column === id && startable(c) && !tried[c.id] && !resumed[c.id]);
+    // Cards do lançamento primeiro; depois a ordem da coluna.
+    const queue = (id) => cards.filter((c) => c.column === id && startable(c) && !tried[c.id] && !resumed[c.id]).sort((a, b) => (priority(b) ? 1 : 0) - (priority(a) ? 1 : 0));
+    const acked = Object.fromEntries(Object.entries(st.acked || {}).filter(([, at]) => now - at < ACK_AGAIN));
+    const woke = Object.fromEntries(Object.entries(st.woke || {}).filter(([, at]) => now - at < WAKE_AGENT));
+    const role = (a) => String(a.profession || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/(or|ora|a|o)\b/g, '').trim();
 
     const coord = rows.find((r) => r.id === coordinatorId);
     if (coord && !coord.running && !skip.has(coord.id) && now - (st.wakeAt || 0) >= WAKE_EVERY) {
@@ -59,8 +68,20 @@
     }
 
     const idleNoCard = [];
+    const taken = new Set();
     for (const a of rows) {
-      if (a.id === coordinatorId || !free(a)) continue;
+      if (a.id === coordinatorId || skip.has(a.id)) continue;
+      // Fora do escritório com card na coluna: a Central chama e entrega (o Mini Office liga o agente).
+      if (!a.running) {
+        const next = queue(a.id)[0];
+        if (next && !woke[a.id]) {
+          actions.push({ kind: 'start', id: a.id, name: a.name, cardId: next.id, title: next.title, wake: true });
+          woke[a.id] = now;
+          tried[next.id] = now;
+        }
+        continue;
+      }
+      if (!free(a)) continue;
       const lost = stale.get(a.id);
       const next = lost && !resumed[lost.id] ? { ...lost, startedAt: lost.startedAt || 'queued' } : queue(a.id)[0];
       if (next) {
@@ -68,10 +89,26 @@
         gave[a.id] = now;
         if (next.startedAt && !next.recurring) resumed[next.id] = now;
         else tried[next.id] = now;
-      } else {
-        idleNoCard.push(a.name);
-        idleSince[a.id] = st.idleSince?.[a.id] || now;
+        continue;
       }
+      // Sem card: pega da fila de um colega da mesma função que tem mais de um card esperando.
+      const mate = role(a) && rows.find((b) => b.id !== a.id && b.id !== coordinatorId && role(b) === role(a) && queue(b.id).filter((c) => !c.startedAt && !taken.has(c.id)).length > 1);
+      if (mate) {
+        const list = queue(mate.id).filter((c) => !c.startedAt && !taken.has(c.id));
+        const card = list.find(priority) || list[list.length - 1];
+        taken.add(card.id);
+        actions.push({ kind: 'move', id: a.id, name: a.name, from: mate.name, cardId: card.id, title: card.title });
+        gave[a.id] = now;
+        tried[card.id] = now;
+        continue;
+      }
+      // Terminou e respondeu, sem mais card: depois de 3 min a Central dá ciente (a coordenação já recebeu a resposta).
+      if (a.attention === 'reply' && !acked[a.id] && now - (seen[a.id] || now) >= REPLY_ACK) {
+        actions.push({ kind: 'ack', id: a.id, name: a.name });
+        acked[a.id] = now;
+      }
+      idleNoCard.push(a.name);
+      idleSince[a.id] = st.idleSince?.[a.id] || now;
     }
     const longIdle = Object.values(idleSince).some((at) => now - at >= IDLE_LONG);
 
@@ -79,6 +116,7 @@
     const lines = rows.filter((a) => a.id !== coordinatorId).map((a) => [a.name, cards.filter((c) => c.column === a.id).length]).filter(([, n]) => n > 1);
     // Qualquer card terminado conta (mesmo um só e sem mais nada previsto): alguém tem de fazer commit, push e Done.
     const finished = cards.filter((c) => c.column !== 'done' && c.column !== 'me' && c.run?.state === 'review' && !HOLD.test(c.title || '')).length;
+    attention = attention.filter((x) => x.level !== 'low' && !CENTRAL_KEYS.has(x.key));
     const needs = (idleNoCard.length && (todo || lines.length)) || finished > 0 || attention.length > 0;
     // Coordenadora parada com uma pergunta para a dona há 5 min: a dona não é intermediária.
     let asking = false;
@@ -93,13 +131,13 @@
       actions.push({ kind: 'nudge', id: coord.id, name: coord.name, text: asking ? text.replace('[Central]', '[Central] A dona não responde perguntas de processo: decida pelas suas instruções e pelo AGENTS.md e siga. Só aprovação de produção na Play ou gasto de dinheiro espera por ela.') : text });
       st.nudgeAt = now;
     }
-    return { actions, state: { ...st, seen, queued, idleSince, cards: tried, resumed, gave } };
+    return { actions, state: { ...st, seen, queued, idleSince, cards: tried, resumed, gave, acked, woke } };
   }
 
   function nudgeText(idle, lines, todo, finished = 0, attention = []) {
     const queues = [...lines.map(([n, k]) => `${n} ${k}`), todo ? `To do ${todo}` : ''].filter(Boolean).join(', ');
     const parts = ['[Central]'];
-    if (attention.length) parts.push(`Atenção agora tem ${attention.length} ${attention.length === 1 ? 'item' : 'itens'}: trate todos até zerar (cada um sai da lista quando resolvido; use attention_now para ver a lista atual).\n${attention.slice(0, 10).map((a, i) => `${i + 1}. ${a.text}${a.hint ? ` → ${a.hint}` : ''}`).join('\n')}${attention.length > 10 ? `\n… e mais ${attention.length - 10}.` : ''}\n`);
+    if (attention.length) parts.push(`Atenção agora tem ${attention.length} ${attention.length === 1 ? 'item' : 'itens'}: trate todos até zerar (cada um sai quando resolvido; o que não precisa de nada ou você já tratou, dê ciente com attention_ack pelo número de attention_now). A Central já cuida sozinha de quem respondeu sem card, de quem está fora com card e de passar card entre gente da mesma função.\n${attention.slice(0, 10).map((a, i) => `${i + 1}. ${a.text}${a.hint ? ` → ${a.hint}` : ''}`).join('\n')}${attention.length > 10 ? `\n… e mais ${attention.length - 10}.` : ''}\n`);
     if (idle.length) parts.push(`Livres sem card: ${idle.join(', ')}. Filas: ${queues}. Distribua agora: passar card é trabalho seu (um card para cada livre, na ordem de docs/RELEASES.md; quem é da mesma função pode pegar da fila do colega), sem esperar a dona.`);
     if (finished) parts.push(`${finished} ${finished === 1 ? 'card terminado' : 'cards terminados'} (revisar) nas colunas: confira, faça commit e push do que falta e mova para Done; o que já não vale, mova para Done com o motivo.`);
     parts.push('Card que depende de algo: escreva o motivo no título com [espera: …].');
@@ -110,7 +148,7 @@
     return '[Central] A Central te ligou porque você estava fora e a equipe parou. Faça a conferência da skill coordenacao-kanban agora: quem espera por você, quadro limpo, e um card para cada pessoa livre.';
   }
 
-  const api = { decide, wakeText, nudgeText, startable, DEFAULTS };
+  const api = { decide, wakeText, nudgeText, startable, DEFAULTS, CENTRAL_KEYS };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.Auto = api;
 })(typeof window !== 'undefined' ? window : globalThis);

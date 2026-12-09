@@ -63,7 +63,7 @@ const Fallback = (() => {
   // Ex.: o aviso do Claude sobre o auto mode quando passa pela reserva (localhost:20128).
   const NOTICE_KEY = /Enter to continue\s*·\s*Esc to cancel/i;
   const NOTICE_SAFE = /(auto mode|classifier|We're changing|What's new|release notes|novidades)/i;
-  const DANGER = /(allow|permit|permiss|delete|apagar|run this|execute|bash\(|yes, and|don't ask|trust (this|the) folder)/i;
+  const DANGER = /(do you want to|allow (this|once|always|all)|yes, and don't ask|trust (this|the) folder|\bdelete\b|apagar|bash\(|run (this|the) command)/i;
   const noticeOnScreen = (screen) => {
     const tail = screenText(screen).split('\n').slice(-30).join('\n');
     return NOTICE_KEY.test(tail) && NOTICE_SAFE.test(tail) && !DANGER.test(tail);

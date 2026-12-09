@@ -1994,7 +1994,7 @@
       const log = [...(config.autoLog || [])];
       const note = (text) => log.unshift({ at: new Date().toISOString(), text });
       // Aviso que só pede Enter (ex.: o do auto mode na reserva) trava o agente: aperta Enter.
-      for (const a of result.team.filter((x) => x.running && x.status !== 'working')) {
+      for (const a of result.team.filter((x) => x.running)) {
         const r = await Link.api(`/api/agents/${a.id}`);
         if (r.error || r.menu?.options?.length || !Fallback.noticeOnScreen(r.screen)) continue;
         const k = await Link.api(`/api/agents/${a.id}/keys`, { key: 'enter' });

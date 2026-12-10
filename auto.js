@@ -27,7 +27,7 @@
 
   // rows: [{id,name,running,status,attention,menu,runningCard}]; cards: [{id,title,column,run}]
   // state: {seen:{id:at}, cards:{cardId:at}, wakeAt, nudgeAt}
-  function decide({ rows, cards, coordinatorId, config, state, now, skip = new Set(), attention = [], priority = () => false }) {
+  function decide({ rows, cards, coordinatorId, config, state, now, skip = new Set(), attention = [], priority = () => false, tools = true }) {
     const cfg = { ...DEFAULTS, ...(config || {}) };
     const st = { seen: {}, cards: {}, wakeAt: 0, nudgeAt: 0, ...(state || {}) };
     const seen = {};
@@ -165,17 +165,17 @@
     // Para a coordenação, card "em andamento" na coluna dela não conta: livre é estar parada no prompt.
     const coordFree = coord && !skip.has(coord.id) && (coord.status === 'idle' || (coord.status === 'calling' && coord.attention === 'reply'));
     if (coord && coord.running && !coord.menu && (((coordFree || asking) && (needs || asking)) || busyButNeeded) && now - (st.nudgeAt || 0) >= (coordFree || asking ? NUDGE_EVERY : NUDGE_BUSY)) {
-      const text = nudgeText(idleNoCard, lines, todo, finished, attention);
+      const text = nudgeText(idleNoCard, lines, todo, finished, attention, tools);
       actions.push({ kind: 'nudge', id: coord.id, name: coord.name, text: asking ? text.replace('[Central]', '[Central] A dona não responde perguntas de processo: decida pelas suas instruções e pelo AGENTS.md e siga. Só aprovação de produção na Play ou gasto de dinheiro espera por ela.') : text });
       st.nudgeAt = now;
     }
     return { actions, state: { ...st, seen, queued, idleSince, cards: tried, resumed, gave, acked, woke, poked, stopped } };
   }
 
-  function nudgeText(idle, lines, todo, finished = 0, attention = []) {
+  function nudgeText(idle, lines, todo, finished = 0, attention = [], tools = true) {
     const queues = [...lines.map(([n, k]) => `${n} ${k}`), todo ? `To do ${todo}` : ''].filter(Boolean).join(', ');
     const parts = ['[Central]'];
-    if (attention.length) parts.push(`Atenção agora tem ${attention.length} ${attention.length === 1 ? 'item' : 'itens'}: trate todos até zerar (cada um sai quando resolvido; o que não precisa de nada ou você já tratou, dê ciente com attention_ack pelo número de attention_now). A Central já cuida sozinha de quem respondeu sem card, de quem está fora com card e de passar card entre gente da mesma função.\n${attention.slice(0, 10).map((a, i) => `${i + 1}. ${a.text}${a.hint ? ` → ${a.hint}` : ''}`).join('\n')}${attention.length > 10 ? `\n… e mais ${attention.length - 10}.` : ''}\n`);
+    if (attention.length) parts.push(`Atenção agora tem ${attention.length} ${attention.length === 1 ? 'item' : 'itens'}: trate todos até zerar (cada um sai quando resolvido${tools ? '; o que não precisa de nada ou você já tratou, dê ciente com attention_ack pelo número de attention_now' : ''}). A Central já cuida sozinha de quem respondeu sem card, de quem está fora com card e de passar card entre gente da mesma função.\n${attention.slice(0, 10).map((a, i) => `${i + 1}. ${a.text}${a.hint ? ` → ${a.hint}` : ''}`).join('\n')}${attention.length > 10 ? `\n… e mais ${attention.length - 10}.` : ''}\n`);
     if (idle.length) parts.push(`Livres sem card: ${idle.join(', ')}. Filas: ${queues}. Distribua agora: passar card é trabalho seu (um card para cada livre, na ordem de docs/RELEASES.md; quem é da mesma função pode pegar da fila do colega), sem esperar a dona.`);
     if (finished) parts.push(`${finished} ${finished === 1 ? 'card terminado' : 'cards terminados'} (revisar) nas colunas: confira, faça commit e push do que falta e mova para Done; o que já não vale, mova para Done com o motivo.`);
     parts.push('Card que depende de algo: escreva o motivo no título com [espera: …].');

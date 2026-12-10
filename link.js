@@ -32,6 +32,11 @@ const Link = (() => {
   }
 
   let pair = null; // { h: hostId, k: token }
+  // Mesmo id no signaling enquanto a Central estiver aberta: o Mini Office só descarta as
+  // conexões antigas de quem manda OFFER com o mesmo id (src). Com um id novo a cada
+  // reconexão, as antigas ficavam ocupando vaga até lotar o limite dele (12) e ninguém mais entrava.
+  let me = { id: `mop${rand(16)}`, token: rand(16) };
+  let lostTimer = 0;
   let ws = null;
   let wsOpen = false;
   let heartbeat = 0;
@@ -64,7 +69,7 @@ const Link = (() => {
 
   function openSocket() {
     if (ws || !pair) return;
-    const socket = new WebSocket(`${SIGNAL}&id=mop${rand(16)}&token=${rand(16)}&version=1.5.4`);
+    const socket = new WebSocket(`${SIGNAL}&id=${me.id}&token=${me.token}&version=1.5.4`);
     ws = socket;
     socket.onmessage = (e) => {
       let m;
@@ -76,6 +81,9 @@ const Link = (() => {
       if (m.type === 'OPEN') {
         wsOpen = true;
         call();
+      } else if (m.type === 'ID-TAKEN') {
+        me = { id: `mop${rand(16)}`, token: rand(16) }; // o servidor ainda guarda o id antigo
+        socket.close();
       } else if (m.src === pair?.h) onSignal(m);
     };
     socket.onclose = () => {
@@ -92,6 +100,7 @@ const Link = (() => {
 
   function teardown() {
     clearTimeout(attemptTimer);
+    clearTimeout(lostTimer);
     try {
       channel?.close();
       pc?.close();
@@ -164,7 +173,13 @@ const Link = (() => {
     ch.onmessage = (e) => channel === ch && receive(e.data);
     ch.onclose = () => channel === ch && (teardown(), schedule(1500));
     peer.onicecandidate = (e) => e.candidate && pc === peer && signal('CANDIDATE', { candidate: e.candidate.toJSON(), type: 'data', connectionId: myCid });
-    peer.onconnectionstatechange = () => pc === peer && peer.connectionState === 'failed' && (teardown(), schedule(2000));
+    peer.onconnectionstatechange = () => {
+      if (pc !== peer) return;
+      clearTimeout(lostTimer);
+      if (peer.connectionState === 'failed') return teardown(), schedule(2000);
+      // "disconnected" pode durar muito sem virar "failed": se não voltar em 10 s, refaz a conexão.
+      if (peer.connectionState === 'disconnected') lostTimer = setTimeout(() => pc === peer && (teardown(), schedule(500)), 10000);
+    };
     attemptTimer = setTimeout(() => pc === peer && !authed && (teardown(), schedule(5000)), ATTEMPT_MS);
     try {
       await peer.setLocalDescription(await peer.createOffer());
@@ -261,7 +276,7 @@ const Link = (() => {
     api,
     on: (type, fn) => listeners[type].push(fn),
     status: () => status,
-    _test: { fingerprint, hmac },
+    _test: { fingerprint, hmac, id: () => me.id },
   };
 })();
 

@@ -578,7 +578,7 @@
     return { ok: true };
   }
   function attentionItems() {
-    const base = (result?.attention || []).map((a) => ({ key: a.key, level: a.level, text: attentionText(a), agentId: a.agentId || null, cardId: a.cardId || null, hint: ATT_HINT[a.key] || '', sig: attSig(a) }));
+    const base = (result?.attention || []).map((a) => ({ key: a.key, level: a.level, text: attentionText(a), agentId: a.agentId || null, cardId: a.cardId || null, hint: a.key === 'approval' && !coordTools() ? 'só a dona aprova' : ATT_HINT[a.key] || '', sig: attSig(a) }));
     const acks = config.attentionAck || {};
     // Cards do lançamento que não estão andando vêm antes de tudo (o mesmo card sai da lista comum).
     const names = new Map(officeAgents().map((a) => [a.id, a.name]));
@@ -1615,6 +1615,20 @@
     const agents = officeAgents();
     return agents.find((a) => a.id === config.coordinator) || Team.pickCoordinator(agents) || null;
   }
+  // As ferramentas da Central para a coordenação (answer_permission, attention_now, attention_ack) existem
+  // onde o servidor "central" está ligado: Codex ("npm run coordenacao:codex"), Claude ("npm run
+  // coordenacao:claude") e a reserva gratuita (sempre). Em outra CLI a coordenadora não as tem: a Central
+  // não pede que use, e pedido de permissão fica com a dona.
+  function coordTools() {
+    const c = coordinator();
+    if (!c) return false;
+    const live = liveAgent(c.id) || {};
+    const provider = live.provider || c.provider || 'claude';
+    const has = files?.centralTools || {};
+    if (provider === 'codex') return !!has.codex;
+    if (provider === 'claude') return !!has.claude;
+    return /ia-gratuita/.test(live.command || c.command || files?.customCommand || '');
+  }
 
   function toCardButton(title, details) {
     const who = coordinator();
@@ -2294,7 +2308,7 @@
         note(k.error ? `${a.name} parado num aviso; não deu para apertar Enter (${errText(k.error)})` : `${a.name} estava parado num aviso que só pedia Enter: apertei`);
       }
       for (const r of rows) if (r.running && screenBusy.has(r.id) && !r.menu && r.attention !== 'approval' && r.attention !== 'question') Object.assign(r, { status: 'working', attention: null });
-      const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip, attention: attentionItems(), priority: (c) => LAUNCH.test(c.title || '') });
+      const d = Auto.decide({ rows, cards: officeCards().filter((c) => c.column !== 'done'), coordinatorId: coord?.id, config: autoCfg(), state: config.autoState, now: Date.now(), skip, attention: attentionItems().filter((x) => coordTools() || x.key !== 'approval'), tools: coordTools(), priority: (c) => LAUNCH.test(c.title || '') });
       if (config.autoMoveErr === 'notFound') d.actions = d.actions.filter((x) => x.kind !== 'move'); // sem mover pela conexão: passar entre colegas fica com a coordenação
       const c0 = rows.find((r) => r.id === coord?.id);
       autoTick = { at: new Date().toISOString(), coord: c0 ? { name: c0.name, status: c0.status, running: c0.running, menu: c0.menu, attention: c0.attention } : null, attention: attentionItems().length, actions: d.actions.map((x) => `${x.kind}:${x.name}`), free: rows.filter((r) => r.running && r.status === 'idle').map((r) => r.name), review: officeCards().filter((c) => c.column !== 'done' && c.run?.state === 'review').length, withFrom: officeCards().filter((c) => c.column !== 'done' && c.from).length, replied: Auto.repliedMessages(officeCards(), (c) => LAUNCH.test(c.title || '')).length };
@@ -2409,7 +2423,7 @@
     relayBusy = true;
     try {
       const now = Date.now();
-      const d = Relay.decide({ team: result.team.filter((a) => !cleaning().has(a.id)), coordinatorId: coord.id, config: relayCfg(), state: config.relayState, now, waitingSince: relaySince });
+      const d = Relay.decide({ team: result.team.filter((a) => !cleaning().has(a.id)), coordinatorId: coord.id, config: { ...relayCfg(), approvals: relayCfg().approvals && coordTools() }, state: config.relayState, now, waitingSince: relaySince });
       const log = [...(config.relayLog || [])];
       if (d.startCoordinator && now - relayStartAt > 3 * MIN) {
         relayStartAt = now;
@@ -2422,7 +2436,7 @@
           const r = await Link.api(`/api/agents/${it.id}`);
           items.push({ ...it, now, screen: r.error ? '' : r.screen, menu: r.error ? null : r.menu });
         }
-        const r = await Link.api(`/api/agents/${coord.id}/message`, { text: Relay.message(items, coord.name) });
+        const r = await Link.api(`/api/agents/${coord.id}/message`, { text: Relay.message(items, coord.name, coordTools()) });
         const names = d.send.map((x) => x.name).join(', ');
         log.unshift({ at: new Date().toISOString(), text: r.error ? `Não deu para avisar ${coord.name} (${names}): ${errText(r.error)}` : `${names} → ${coord.name}` });
         if (r.error) for (const it of d.send) delete d.state.sent[it.id]; // tenta de novo no próximo ciclo
@@ -2451,7 +2465,7 @@
     const approvals = h('input', { type: 'checkbox', checked: cfg.approvals || null });
     form.append(
       h('label', { class: 'check' }, enabled, ` Encaminhar para ${coord ? coord.name : 'a coordenação'} quem espera por você`),
-      h('label', { class: 'check' }, approvals, ` ${coord ? coord.name : 'A coordenação'} também responde pedidos de permissão (precisa de "npm run coordenacao:codex" uma vez)`),
+      h('label', { class: 'check' }, approvals, ` ${coord ? coord.name : 'A coordenação'} também responde pedidos de permissão (precisa de "npm run coordenacao:codex" ou "npm run coordenacao:claude" uma vez; na reserva gratuita já vem)`),
       h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Encaminhar depois de esperar (0 = assim que chamar)'), h('span', { class: 'goal-input' }, minutes, h('span', { class: 'unit' }, 'min')), h('span', {})),
       h('label', { class: 'goal-field' }, h('span', { class: 'goal-name' }, 'Se ainda estiver esperando, me avisar depois de'), h('span', { class: 'goal-input' }, escalate, h('span', { class: 'unit' }, 'min')), h('span', {})),
       h('div', { class: 'say-row' }, h('span', { class: 'hint' }, coord ? '' : 'Nenhum agente com cargo de coordenação encontrado: escolha um em "Quem recebe os cards de melhoria".'), h('button', { type: 'submit', class: 'primary' }, 'Salvar')),
@@ -2485,6 +2499,16 @@
     api: (path, body) => Link.api(path, body),
     // Entregas (só leitura: git e GitHub). O PC só aceita a pasta de um escritório conhecido.
     deliveries: (cwd, force) => window.central.deliveries(String(cwd || ''), !!force),
+    // Atualizar a Central pelo celular: o mesmo do botão daqui (baixa, testa, reinstala e abre de novo).
+    update: async (op) => {
+      if (!window.central.updateCheck) return { error: 'notAllowed' };
+      if (op === 'check') return (await window.central.updateCheck().catch(() => null)) || { error: 'failed' };
+      if (updBusy) return { error: 'Já está atualizando.' };
+      await checkUpdate();
+      if (!upd?.available) return { error: 'Não há versão nova.' };
+      startUpdate(); // leva minutos (testes, instalação): o celular não espera; se falhar, o aviso aparece aqui no PC
+      return { ok: true };
+    },
     push: async (body) => {
       if (body.op === 'test') return window.central.push({ op: 'send', title: 'Central dos Agentes', body: 'Teste: as notificações da Central chegam neste celular. 🎉', tag: 'teste' });
       return window.central.push(body);
@@ -2601,21 +2625,29 @@
     window.central.onUpdateStep?.((step) => {
       $('#update').textContent = `⏳ ${step}…`;
     });
-    $('#update').addEventListener('click', async () => {
-      if (updBusy || !upd?.available) return;
-      updBusy = true;
-      const b = $('#update');
-      b.disabled = true;
-      const r = await window.central.updateApply();
-      if (r.ok) {
-        b.textContent = '✔️ Reinstalando: a Central fecha e abre de novo';
-        return;
-      }
-      updBusy = false;
+    $('#update').addEventListener('click', () => {
+      if (!updBusy && upd?.available) startUpdate();
+    });
+  }
+  // No PC aplica aqui; no celular pede ao PC (a conexão cai enquanto a Central do PC reinstala e volta sozinha).
+  async function startUpdate() {
+    updBusy = true;
+    const b = $('#update');
+    if (b) b.disabled = true;
+    if (b && window.CENTRAL_PHONE) b.textContent = '⏳ Atualizando no PC…';
+    const r = (await window.central.updateApply()) || { error: 'failed' };
+    if (r.ok) {
+      if (b) b.textContent = window.CENTRAL_PHONE ? '✔️ O PC está reinstalando: volta em 1 a 2 min' : '✔️ Reinstalando: a Central fecha e abre de novo';
+      if (window.CENTRAL_PHONE) setTimeout(() => location.reload(), 120000);
+      return r;
+    }
+    updBusy = false;
+    if (b) {
       b.disabled = false;
       b.textContent = '⬆ Tentar atualizar de novo';
-      toast(`A atualização parou em "${r.step}": ${r.error}. Nada mudou no app instalado. Detalhes em ${r.logFile}.`, true);
-    });
+    }
+    toast(r.step ? `A atualização parou em "${r.step}": ${r.error}. Nada mudou no app instalado. Detalhes em ${r.logFile}.` : `Não deu para atualizar: ${r.error}`, true);
+    return r;
   }
 
   $('#reload').addEventListener('click', async () => {

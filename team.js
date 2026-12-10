@@ -173,6 +173,10 @@ const Team = (() => {
         if (r?.error) return fail(r.error);
         return ok(`Ciente: "${x.text}" saiu do Atenção agora. Faltam ${items.length - 1}. Use attention_now de novo: os números mudam.`);
       },
+      // Escondida (bin/mcp-equipe.js usa para decidir se mostra as ferramentas da coordenação).
+      async is_coordinator(me) {
+        return ok(isCoordinator(me) ? 'yes' : 'no');
+      },
       async answer_permission(me, { agent_id, option }) {
         if (!isCoordinator(me)) return fail('Only the coordinator can answer permission menus.');
         if (getConfig().relay?.enabled === false || getConfig().relay?.approvals === false) return fail('The user turned off permission answers by the coordinator in the Central.');

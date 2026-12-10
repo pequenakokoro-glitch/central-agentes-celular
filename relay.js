@@ -58,11 +58,11 @@
     return Object.values(s).filter((v) => typeof v === 'string' || Array.isArray(v)).map(screenText).join('\n');
   };
 
-  function message(items, coordName) {
+  function message(items, coordName, tools = true) {
     const parts = items.map((i) => {
       const mins = Math.max(1, Math.round((i.now - i.since) / MIN));
       const tail = screenText(i.screen).split('\n').map((l) => l.trimEnd()).filter((l, n, all) => l || (n > 0 && all[n - 1])).slice(-15).join('\n').trim();
-      const menu = i.menu?.options?.length ? `\nPEDIDO DE PERMISSÃO${i.menu.question ? `: ${i.menu.question}` : ''}\n${i.menu.options.map((o) => `  ${o.n}. ${o.text}`).join('\n')}\n(id para answer_permission: ${i.id})` : '';
+      const menu = i.menu?.options?.length ? `\nPEDIDO DE PERMISSÃO${i.menu.question ? `: ${i.menu.question}` : ''}\n${i.menu.options.map((o) => `  ${o.n}. ${o.text}`).join('\n')}${tools ? `\n(id para answer_permission: ${i.id})` : ''}` : '';
       return `— ${i.name}${i.profession ? ` (${i.profession})` : ''}, esperando há ${mins} min. Final da tela:\n${tail || '(tela vazia)'}${menu}`;
     });
     return [
@@ -71,7 +71,7 @@
       parts.join('\n\n'),
       '',
       'Você coordena: se o próximo passo é de alguém do time (repassar card, pedir conferência, decidir a ordem, responder uma dúvida do fluxo), resolva agora com send_task ou pelo quadro. Para responder a quem está esperando, mande um send_task para essa pessoa.',
-      items.some((i) => i.menu?.options?.length) ? 'Pedido de permissão: responda com a ferramenta answer_permission (agent_id e o número da opção). Aprove o que é seguro e está dentro das regras do projeto; recuse o que apaga coisas, sai da pasta do projeto, publica, envia para a main/produção, paga ou mexe em dados pessoais, e deixe esses para a dona.' : null,
+      items.some((i) => i.menu?.options?.length) ? !tools ? 'Pedido de permissão: você não tem como responder daqui; fica com a dona. Não procure ferramenta para isso.' : 'Pedido de permissão: responda com a ferramenta answer_permission (agent_id e o número da opção). Aprove o que é seguro e está dentro das regras do projeto; recuse o que apaga coisas, sai da pasta do projeto, publica, envia para a main/produção, paga ou mexe em dados pessoais, e deixe esses para a dona.' : null,
       'Se só a dona pode decidir (publicar, pagar, algo sensível ou de saúde mental), não decida por ela: deixe um resumo de uma linha para ela e siga.',
     ].filter((x) => x !== null).join('\n');
   }

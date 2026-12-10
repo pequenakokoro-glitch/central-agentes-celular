@@ -124,6 +124,9 @@
     copy: async (text) => navigator.clipboard?.writeText(text),
     which: async () => null,
     deliveries: async (cwd, force) => raw.api('/deliveries', { cwd, force: !!force }),
+    // Atualização da Central do PC, pedida daqui: o PC baixa, testa, reinstala e abre de novo.
+    updateCheck: async () => raw.api('/update', { op: 'check' }),
+    updateApply: async () => raw.api('/update', { op: 'apply' }),
     onChanged: (fn) => (changed = fn),
   };
 

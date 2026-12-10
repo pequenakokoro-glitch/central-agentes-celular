@@ -188,10 +188,10 @@ const Team = (() => {
         const opts = d.menu?.options || [];
         const pick = opts.find((o) => Number(o.n) === Number(option));
         if (!d.menu || !opts.length) return fail(`${target.name} has no permission menu waiting now.`);
-        if (!pick) return fail(`Option ${option} is not in the menu. Options: ${opts.map((o) => `${o.n}. ${o.text}`).join(' | ')}`);
+        if (!pick) return fail(`Option ${option} is not in the menu. Options: ${opts.map((o) => `${o.n}. ${o.label ?? o.text}`).join(' | ')}`);
         const r = await api(`/api/agents/${target.id}/choose`, { option: Number(pick.n) });
         if (r.error) return fail(`Could not answer: ${r.error}`);
-        return ok(`Answered ${target.name}: ${pick.n}. ${pick.text}`);
+        return ok(`Answered ${target.name}: ${pick.n}. ${pick.label ?? pick.text}`);
       },
 
       // Só a dona (pela ponte local): o fim da tela de um agente e o menu aberto, para conferir sem abrir o Mini Office.
@@ -204,7 +204,7 @@ const Team = (() => {
         const raw = d.screen;
         const text = typeof raw === 'string' ? raw : Array.isArray(raw?.lines) ? raw.lines.join('\n') : '';
         const tail = text.split('\n').slice(-Math.min(Math.max(Number(lines) || 40, 5), 200)).join('\n');
-        const menu = d.menu?.options?.length ? `\n\nMenu: ${d.menu.options.map((o) => `${o.n}. ${o.text}`).join(' | ')}` : '';
+        const menu = d.menu?.options?.length ? `\n\nMenu: ${d.menu.options.map((o) => `${o.n}. ${o.label ?? o.text}`).join(' | ')}` : '';
         return ok(`${target.name}: ${d.agent?.running ? 'no escritório' : 'fora'}${d.agent?.attention ? ` · ${d.agent.attention}` : ''}\n\n${tail}${menu}`);
       },
 

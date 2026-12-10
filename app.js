@@ -1438,7 +1438,7 @@
         const opts = h('div', { class: 'menu-opts' });
         for (const o of d.menu.options) {
           opts.append(
-            btn(`${o.n}. ${o.text}`, async (ev) => {
+            btn(`${o.n}. ${o.label ?? o.text}`, async (ev) => {
               ev.target.disabled = true;
               const r = await act(`/api/agents/${row.id}/choose`, { option: o.n }, 'Resposta enviada.');
               if (r) setTimeout(() => loadDrawer(row.id), 800);

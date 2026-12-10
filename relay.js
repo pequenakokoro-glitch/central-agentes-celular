@@ -62,7 +62,7 @@
     const parts = items.map((i) => {
       const mins = Math.max(1, Math.round((i.now - i.since) / MIN));
       const tail = screenText(i.screen).split('\n').map((l) => l.trimEnd()).filter((l, n, all) => l || (n > 0 && all[n - 1])).slice(-15).join('\n').trim();
-      const menu = i.menu?.options?.length ? `\nPEDIDO DE PERMISSÃO${i.menu.question ? `: ${i.menu.question}` : ''}\n${i.menu.options.map((o) => `  ${o.n}. ${o.text}`).join('\n')}${tools ? `\n(id para answer_permission: ${i.id})` : ''}` : '';
+      const menu = i.menu?.options?.length ? `\nPEDIDO DE PERMISSÃO${i.menu.question ? `: ${i.menu.question}` : ''}\n${i.menu.options.map((o) => `  ${o.n}. ${o.label ?? o.text}`).join('\n')}${tools ? `\n(id para answer_permission: ${i.id})` : ''}` : '';
       return `— ${i.name}${i.profession ? ` (${i.profession})` : ''}, esperando há ${mins} min. Final da tela:\n${tail || '(tela vazia)'}${menu}`;
     });
     return [
